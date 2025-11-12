@@ -1,0 +1,139 @@
+import { MintQuoteState } from "@cashu/cashu-ts";
+import {
+  type Proof,
+  type GetInfoResponse,
+  CashuWallet,
+  CashuMint,
+} from "@cashu/cashu-ts";
+
+/**
+ * CashuMintClient provides a simplified interface to interact with Cashu mints
+ * using the official @cashu/cashu-ts library. It handles mint quotes, token minting,
+ * and mint information retrieval.
+ *
+ * This client abstracts away the cryptographic complexities of blinded minting
+ * and provides a clean API for common operations.
+ */
+export class CashuMintClient {
+  private mintUrl: string;
+  private wallet: CashuWallet;
+  private mint: CashuMint;
+  private unit: string;
+  private mintLoaded: boolean = false;
+
+  /**
+   * Create a new CashuMintClient instance
+   * @param mintUrl - The URL of the Cashu mint
+   * @param unit - The currency unit (default: 'sat')
+   */
+  constructor(mintUrl: string, unit: string = "sat") {
+    this.mintUrl = mintUrl.replace(/\/$/, "");
+    this.unit = unit;
+    this.mint = new CashuMint(this.mintUrl);
+    this.wallet = new CashuWallet(this.mint, { unit });
+  }
+
+  /**
+   * Ensure the mint keys are loaded before operations
+   */
+  private async ensureMintLoaded(): Promise<void> {
+    if (!this.mintLoaded) {
+      await this.wallet.loadMint();
+      this.mintLoaded = true;
+    }
+  }
+
+  /**
+   * Request a mint quote from the mint
+   * @param amount - Amount to mint
+   * @param unit - Currency unit (defaults to constructor unit)
+   * @returns Quote ID, payment request (invoice), and expiry
+   */
+  async requestMintQuote(
+    amount: number,
+    unit: string = this.unit,
+  ): Promise<{
+    quoteId: string;
+    invoice: string;
+    expiry?: number;
+  }> {
+    await this.ensureMintLoaded();
+
+    const quote = await this.wallet.createMintQuote(amount);
+
+    return {
+      quoteId: quote.quote,
+      invoice: quote.request,
+      expiry: quote.expiry,
+    };
+  }
+
+  /**
+   * Check the status of a mint quote
+   * @param quoteId - The quote ID to check
+   * @returns Payment status and expiry
+   */
+  async checkMintQuote(quoteId: string): Promise<{
+    paid: boolean;
+    expiry?: number;
+  }> {
+    await this.ensureMintLoaded();
+
+    const quote = await this.wallet.checkMintQuote(quoteId);
+
+    return {
+      paid: quote.state === MintQuoteState.PAID,
+      expiry: quote.expiry,
+    };
+  }
+
+  /**
+   * Mint tokens for a paid quote
+   * @param quoteId - The paid quote ID
+   * @param _outputs - Deprecated parameter kept for API compatibility (cashu-ts handles blinding)
+   * @returns Minted token signatures
+   */
+  async mintTokens(quoteId: string): Promise<Array<Proof>> {
+    await this.ensureMintLoaded();
+
+    // Check quote status first
+    const quote = await this.wallet.checkMintQuote(quoteId);
+
+    if (quote.state !== MintQuoteState.PAID) {
+      throw new Error(
+        `Quote ${quoteId} is not paid. Current state: ${quote.state}`,
+      );
+    }
+
+    // Mint proofs - @cashu/cashu-ts handles the cryptographic operations including blinding
+    const proofs = await this.wallet.mintProofs(
+      quote.amount as number,
+      quote.quote,
+    );
+
+    // Map proofs to the expected signature format for compatibility
+    return proofs;
+  }
+
+  /**
+   * Get information about the mint
+   * @returns Mint information
+   */
+  async getMintInfo(): Promise<GetInfoResponse> {
+    return await this.mint.getInfo();
+  }
+
+  /**
+   * Get the underlying cashu-ts Wallet instance for advanced operations
+   */
+  getWallet(): CashuWallet {
+    return this.wallet;
+  }
+
+  /**
+   * Get the underlying cashu-ts Mint instance for advanced operations
+   */
+  getMint(): CashuMint {
+    return this.mint;
+  }
+}
