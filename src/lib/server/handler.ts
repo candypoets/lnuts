@@ -86,7 +86,7 @@ export class LnutsHandler {
   /**
    * Start polling for paid MintQuotes
    */
-  startMintQuotePolling(intervalMs: number = 10000): void {
+  startMintQuotePolling(intervalMs: number = 1000): void {
     this._pollingInterval = setInterval(async () => {
       try {
         await this.pollMintQuotes();
