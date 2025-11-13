@@ -5,13 +5,14 @@ const migrations = [
   `
   CREATE TABLE IF NOT EXISTS claims (
     alias TEXT PRIMARY KEY,
-    npub TEXT NOT NULL,
+    pubkey TEXT NOT NULL,
     mint_url TEXT NOT NULL,
+    relay_url TEXT,
     created_at INTEGER NOT NULL,
     claimed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
 
-  CREATE INDEX IF NOT EXISTS idx_claims_npub ON claims(npub);
+  CREATE INDEX IF NOT EXISTS idx_claims_pubkey ON claims(pubkey);
   `,
 
   `
@@ -54,8 +55,9 @@ const migrations = [
   `,
 ];
 
-export function setupDatabase(dbPath: string = "./data/lnuts.db") {
-  const db = new Database(dbPath);
+export function setupDatabase(dbPath: string = "./data") {
+  console.log("dbPath", dbPath);
+  const db = new Database(join(dbPath, "lnuts.db"));
 
   // Enable foreign keys
   db.pragma("foreign_keys = ON");
@@ -70,7 +72,7 @@ export function setupDatabase(dbPath: string = "./data/lnuts.db") {
 
 export type Claim = {
   alias: string;
-  npub: string;
+  pubkey: string;
   mint_url: string;
   created_at: number;
   claimed_at: string;

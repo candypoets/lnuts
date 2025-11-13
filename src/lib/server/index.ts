@@ -19,7 +19,6 @@ import type { LnutsOptions } from "./handler";
 export * from "./db/schema.js";
 export * from "./nostr/delivery.js";
 export * from "./cashu/client.js";
-export * from "./lnurl/handler.js";
 
 // Convenience factory function
 export function lnuts(options?: Lno) {

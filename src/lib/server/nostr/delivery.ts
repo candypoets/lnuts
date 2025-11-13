@@ -1,16 +1,23 @@
-import { SimplePool, getPublicKey, finalizeEvent } from "nostr-tools";
+import { SimplePool, getPublicKey, finalizeEvent, nip19 } from "nostr-tools";
 import type { Event } from "nostr-tools";
 import { setupDatabase } from "../db/schema";
 import { env } from "$env/dynamic/private";
 import { randomBytes } from "crypto";
+import { bytesToHex, hexToBytes } from "nostr-tools/utils";
 
+console.log("db", env.LNUTS_DB_PATH);
 const db = setupDatabase(env.LNUTS_DB_PATH || "./data/lnuts.db");
 const pool = new SimplePool();
 
+let ADMIN_SECRET_KEY;
 // Get admin key from env for signing events
-const ADMIN_SECRET_KEY = env.LNUTS_ADMIN_SECRET_KEY as string;
-if (!ADMIN_SECRET_KEY) {
+if (!env.LNUTS_ADMIN_SECRET_KEY) {
   throw new Error("LNUTS_ADMIN_SECRET_KEY environment variable is required");
+} else if (env.LNUTS_ADMIN_SECRET_KEY.startsWith("nsec")) {
+  const { type, data } = nip19.decode(env.LNUTS_ADMIN_SECRET_KEY);
+  ADMIN_SECRET_KEY = data;
+} else {
+  ADMIN_SECRET_KEY = hexToBytes(env.LNUTS_ADMIN_SECRET_KEY);
 }
 
 const ADMIN_PUBKEY = getPublicKey(ADMIN_SECRET_KEY);

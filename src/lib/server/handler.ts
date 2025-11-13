@@ -4,11 +4,10 @@ import { setupDatabase } from "./db/schema.js";
 import { NostrTokenDelivery } from "./nostr/delivery.js";
 import { CashuMintClient } from "./cashu/client.js";
 import { env } from "$env/dynamic/private";
-import {
-  handleLnurlPayRequest,
-  handleLnurlCallback,
-  handleClaimEvent,
-} from "./lnurl/handler.js";
+import { validateEvent, verifyEvent } from "nostr-tools";
+import type { Event } from "nostr-tools";
+
+import { join } from "path";
 
 export interface LnutsOptions {
   dbPath?: string;
@@ -24,6 +23,7 @@ export class LnutsHandler {
   private _tokenDelivery: NostrTokenDelivery;
   private _mintClient: CashuMintClient;
   private _options: Required<LnutsOptions>;
+  private _pollingInterval: NodeJS.Timeout | null = null;
 
   constructor(options: LnutsOptions = {}) {
     this._options = {
@@ -53,7 +53,7 @@ export class LnutsHandler {
     }
 
     // Initialize database
-    this._db = setupDatabase(this._options.dbPath);
+    this._db = setupDatabase(join(this._options.dbPath));
 
     // Initialize mint client
     this._mintClient = new CashuMintClient(this._options.mintUrl);
@@ -74,10 +74,120 @@ export class LnutsHandler {
       // Start token delivery retry scheduler
       this._tokenDelivery.startRetryScheduler();
 
+      // Start MintQuote polling
+      this.startMintQuotePolling();
+
       console.log("lnuts handler started successfully");
     } catch (error) {
       console.error("Failed to start lnuts handler:", error);
       throw error;
+    }
+  }
+
+  /**
+   * Start polling for paid MintQuotes
+   */
+  startMintQuotePolling(intervalMs: number = 10000): void {
+    this._pollingInterval = setInterval(async () => {
+      try {
+        await this.pollMintQuotes();
+      } catch (error) {
+        console.error("Error in MintQuote polling:", error);
+      }
+    }, intervalMs);
+
+    console.log(`Started MintQuote polling (interval: ${intervalMs}ms)`);
+  }
+
+  /**
+   * Poll pending payments and check if their MintQuotes are paid
+   */
+  async pollMintQuotes(): Promise<void> {
+    // Get all pending payments
+    const pendingPayments = this._db
+      .prepare(
+        "SELECT * FROM payments WHERE status = 'pending' AND mint_quote_id IS NOT NULL",
+      )
+      .all() as any[];
+
+    for (const payment of pendingPayments) {
+      try {
+        // Check if invoice is paid
+        const { paid } = await this._mintClient.checkMintQuote(
+          payment.mint_quote_id,
+        );
+
+        if (!paid) {
+          continue;
+        }
+
+        console.log(
+          `Invoice paid for payment ${payment.id}, minting tokens...`,
+        );
+
+        // Mint tokens
+        const proofs = await this._mintClient.mintTokens(payment.mint_quote_id);
+
+        // Create Cashu token
+        const token = {
+          token: [
+            {
+              mint: payment.mint_url,
+              proofs,
+            },
+          ],
+        };
+
+        // Update payment status
+        const updateStmt = this._db.prepare(`
+          UPDATE payments
+          SET status = 'minted', token_json = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `);
+
+        updateStmt.run(JSON.stringify(token), payment.id);
+
+        console.log(`Tokens minted for payment ${payment.id}`);
+
+        // Get claim info to determine recipient
+        const claim = this._db
+          .prepare("SELECT * FROM claims WHERE alias = ?")
+          .get(payment.alias) as any;
+
+        if (claim) {
+          // Deliver tokens via Nostr
+          const result = await this._tokenDelivery.deliverTokens(
+            payment.id,
+            token,
+            claim.pubkey,
+            payment.amount,
+            "sat",
+          );
+
+          if (!result.success) {
+            console.error(
+              `Failed to deliver tokens for payment ${payment.id}: ${result.error}`,
+            );
+          }
+        }
+      } catch (error) {
+        console.error(
+          `Failed to process payment ${payment.id} in polling:`,
+          error,
+        );
+
+        // Update payment status to failed
+        const updateStmt = this._db.prepare(`
+          UPDATE payments
+          SET status = 'failed', failure_reason = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `);
+
+        updateStmt.run(
+          error instanceof Error ? error.message : "Unknown error",
+          payment.id,
+        );
+      }
     }
   }
 
@@ -93,7 +203,7 @@ export class LnutsHandler {
       const lnurlpMatch = pathname.match(/^\/\.well-known\/lnurlp\/([^/]+)$/);
       if (lnurlpMatch) {
         const alias = lnurlpMatch[1];
-        const result = await handleLnurlPayRequest(alias);
+        const result = await this.handleLnurlPayRequest(alias);
         return new Response(JSON.stringify(result), {
           headers: { "Content-Type": "application/json" },
         });
@@ -108,7 +218,7 @@ export class LnutsHandler {
         const amount = Number(event.url.searchParams.get("amount"));
         const comment = event.url.searchParams.get("comment") || undefined;
 
-        const result = await handleLnurlCallback(alias, amount, comment);
+        const result = await this.handleLnurlCallback(alias, amount, comment);
         return new Response(JSON.stringify(result), {
           headers: { "Content-Type": "application/json" },
         });
@@ -118,7 +228,7 @@ export class LnutsHandler {
       if (pathname === "/api/claims" && event.request.method === "POST") {
         try {
           const claimEvent = await event.request.json();
-          const result = await handleClaimEvent(claimEvent);
+          const result = await this.handleClaimEvent(claimEvent);
           return new Response(JSON.stringify(result), {
             headers: { "Content-Type": "application/json" },
           });
@@ -141,6 +251,254 @@ export class LnutsHandler {
   }
 
   /**
+   * Handle initial LNURL-pay request
+   * Returns metadata and callback URL
+   */
+  async handleLnurlPayRequest(alias: string) {
+    // Look up the alias in claims
+    const claim = this._db
+      .prepare("SELECT * FROM claims WHERE alias = ?")
+      .get(alias) as any;
+
+    if (!claim) {
+      return {
+        status: "error",
+        reason: `Alias ${alias}@${this._options.domain} not found`,
+      };
+    }
+
+    // Return LNURL-pay compatible response
+    return {
+      callback: `https://${this._options.domain}/.well-known/lnurlp/${alias}/callback`,
+      maxSendable: 1000000000, // 10 million sats max
+      minSendable: 1000, // 1 sat min
+      metadata: `[["text/plain", "Pay to ${alias}@${this._options.domain}"], ["text/identifier", "${alias}@${this._options.domain}"]]`,
+      tag: "payRequest",
+      commentAllowed: 100,
+    };
+  }
+
+  /**
+   * Handle LNURL-pay callback - generate invoice
+   */
+  async handleLnurlCallback(alias: string, amount: number, comment?: string) {
+    // Validate amount
+    if (amount < 1000) {
+      return {
+        status: "error",
+        reason: "Amount too small, minimum 1 sat",
+      };
+    }
+
+    if (amount > 1000000000) {
+      return {
+        status: "error",
+        reason: "Amount too large, maximum 10 million sats",
+      };
+    }
+
+    // Look up claim
+    const claim = this._db
+      .prepare("SELECT * FROM claims WHERE alias = ?")
+      .get(alias) as any;
+
+    if (!claim) {
+      return {
+        status: "error",
+        reason: `Alias ${alias}@${this._options.domain} not found`,
+      };
+    }
+
+    try {
+      // Request mint quote from Cashu mint
+      const { quoteId, invoice, expiry } =
+        await this._mintClient.requestMintQuote(
+          Math.floor(amount / 1000), // Convert msats to sats
+          "sat",
+        );
+
+      const paymentId = quoteId;
+      // Store payment session
+      const stmt = this._db.prepare(`
+        INSERT INTO payments (id, alias, invoice, amount, mint_url, mint_quote_id, status)
+        VALUES (?, ?, ?, ?, ?, ?, 'pending')
+      `);
+
+      stmt.run(
+        paymentId,
+        alias,
+        invoice,
+        amount,
+        this._options.mintUrl,
+        quoteId,
+      );
+
+      console.log(
+        `Generated invoice for ${alias}: ${paymentId}, amount: ${amount} msats`,
+      );
+
+      // Return LNURL-pay compatible response with invoice
+      return {
+        pr: invoice,
+        successAction: {
+          tag: "message",
+          message: `Payment to ${alias}@${this._options.domain} will be sent as Cashu tokens via Nostr`,
+        },
+        routes: [],
+      };
+    } catch (error) {
+      console.error("Failed to generate invoice:", error);
+
+      return {
+        status: "error",
+        reason: "Failed to generate invoice",
+      };
+    }
+  }
+
+  /**
+   * Handle Nostr claim event (kind 9322)
+   * Verifies and stores alias to pubkey mapping
+   */
+  async handleClaimEvent(
+    event: Event,
+  ): Promise<{ status: string; message?: string; reason?: string }> {
+    try {
+      // Validate event structure
+      if (!validateEvent(event)) {
+        return {
+          status: "error",
+          reason: "Invalid event structure",
+        };
+      }
+
+      // Verify event signature
+      if (!verifyEvent(event)) {
+        return {
+          status: "error",
+          reason: "Invalid event signature",
+        };
+      }
+
+      // Check event kind
+      if (event.kind !== 9322) {
+        return {
+          status: "error",
+          reason: `Invalid event kind: expected 9322, got ${event.kind}`,
+        };
+      }
+
+      // Parse content as JSON
+      let claimData: any;
+      try {
+        claimData = JSON.parse(event.content);
+      } catch {
+        return {
+          status: "error",
+          reason: "Invalid JSON content",
+        };
+      }
+
+      // Validate claim data structure
+      if (!claimData.alias || typeof claimData.alias !== "string") {
+        return {
+          status: "error",
+          reason: "Missing or invalid alias in event content",
+        };
+      }
+
+      // Validate alias format (alphanumeric and underscores only, reasonable length)
+      if (!/^[a-zA-Z0-9_]{1,30}$/.test(claimData.alias)) {
+        return {
+          status: "error",
+          reason:
+            "Alias must be 1-30 characters, alphanumeric and underscores only",
+        };
+      }
+
+      // Get relay from tags or use default
+      const relayTag = event.tags.find((tag) => tag[0] === "relay");
+      const relayUrl = relayTag?.[1];
+
+      const mintTag = event.tags.find((tag) => tag[0] === "mint");
+      const mintUrlTag = mintTag?.[1];
+
+      // use default Mint Url
+      const mintUrl = mintUrlTag || this._options.mintUrl;
+
+      if (!mintUrl) {
+        return {
+          status: "error",
+          reason: "No mint URL specified",
+        };
+      }
+
+      const alias = claimData.alias;
+
+      // Check if alias is already claimed by someone else
+      const existingClaim = this._db
+        .prepare("SELECT * FROM claims WHERE alias = ?")
+        .get(alias);
+
+      if (existingClaim && existingClaim.pubkey !== event.pubkey) {
+        return {
+          status: "error",
+          reason: `Alias ${alias} is already claimed by another user`,
+        };
+      }
+
+      // If alias is claimed by the same pubkey, update it
+      if (existingClaim && existingClaim.pubkey === event.pubkey) {
+        const stmt = this._db.prepare(`
+            UPDATE claims
+            SET mint_url = ?, relay_url = ?, created_at = ?
+            WHERE alias = ?
+          `);
+
+        stmt.run(mintUrl, relayUrl || null, event.created_at, alias);
+
+        console.log(`Updated claim for ${alias}@${this._options.domain}`);
+
+        return {
+          status: "success",
+          message: `Alias ${alias}@${this._options.domain} updated successfully`,
+        };
+      }
+
+      // Insert the new claim
+      const insertStmt = this._db.prepare(`
+          INSERT INTO claims (alias, pubkey, mint_url, relay_url, created_at)
+          VALUES (?, ?, ?, ?, ?)
+        `);
+
+      insertStmt.run(
+        alias,
+        event.pubkey,
+        mintUrl,
+        relayUrl || null,
+        event.created_at,
+      );
+
+      console.log(`Successfully claimed ${alias}@${this._options.domain}`);
+
+      return {
+        status: "success",
+        message: `Alias ${alias}@${this._options.domain} claimed successfully`,
+      };
+    } catch (error) {
+      console.error("Error processing claim event:", error);
+
+      return {
+        status: "error",
+        reason:
+          error instanceof Error
+            ? error.message
+            : "Unknown error processing claim",
+      };
+    }
+  }
+
+  /**
    * Get the database instance
    */
   get db(): Database.Database {
@@ -159,6 +517,56 @@ export class LnutsHandler {
    */
   get mintClient(): CashuMintClient {
     return this._mintClient;
+  }
+
+  /**
+   * Delete a claimed alias
+   * @param pubkey The user's public key
+   * @param alias The alias to delete
+   * @returns Status of the operation
+   */
+  async deleteAlias(
+    pubkey: string,
+    alias: string,
+  ): Promise<{ status: string; message?: string; reason?: string }> {
+    try {
+      // Check if the alias exists and belongs to this pubkey
+      const existingClaim = this._db
+        .prepare("SELECT * FROM claims WHERE alias = ? AND pubkey = ?")
+        .get(alias, pubkey);
+
+      if (!existingClaim) {
+        return {
+          status: "error",
+          reason: `Alias ${alias} does not exist or does not belong to this user`,
+        };
+      }
+
+      // Delete the claim
+      const stmt = this._db.prepare(
+        "DELETE FROM claims WHERE alias = ? AND pubkey = ?",
+      );
+      stmt.run(alias, pubkey);
+
+      console.log(
+        `Successfully deleted alias ${alias}@${this._options.domain}`,
+      );
+
+      return {
+        status: "success",
+        message: `Alias ${alias}@${this._options.domain} deleted successfully`,
+      };
+    } catch (error) {
+      console.error("Error deleting alias:", error);
+
+      return {
+        status: "error",
+        reason:
+          error instanceof Error
+            ? error.message
+            : "Unknown error deleting alias",
+      };
+    }
   }
 
   /**
@@ -195,4 +603,3 @@ declare global {
 export * from "./db/schema.js";
 export * from "./nostr/delivery.js";
 export * from "./cashu/client.js";
-export * from "./lnurl/handler.js";

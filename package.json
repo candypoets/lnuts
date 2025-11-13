@@ -1,5 +1,5 @@
 {
-  "name": "lnuts",
+  "name": "@candypoets/lnuts",
   "version": "0.1.0",
   "description": "LNURL-pay to Cashu mint bridge with Nostr integration",
   "type": "module",
@@ -11,7 +11,7 @@
   },
   "exports": {
     ".": "./src/lib/server/index.ts",
-    "./hooks": "./src/lib/server/hooks.ts"
+    "./utils": "./src/lib/server/utils.ts"
   },
   "files": [
     "src/lib"

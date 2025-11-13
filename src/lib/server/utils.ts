@@ -1,0 +1,85 @@
+// import { env } from "$env/dynamic/private";
+import { nip19, type NostrEvent, type UnsignedEvent } from "nostr-tools";
+// import { LnutsHandler } from "./handler.js";
+
+/**
+ * Constructs an unsigned Nostr kind 9322 claim event for a handle
+ *
+ * @param alias - The npub identifier to claim (e.g., 'npub1...')
+ * @param domain - The domain to claim the handle on (defaults to LNUTS_DOMAIN env var)
+ * @param mintUrl - The Cashu mint URL to associate with the claim (defaults to LNUTS_MINT_URL env var)
+ * @returns The claim event structure ready for signing
+ */
+export function constructClaimEvent(
+  alias: string,
+  pubkey: string,
+  mintUrl?: string,
+  relays?: string[],
+): UnsignedEvent {
+  // Validate the alias is a proper npub
+  if (!/^[a-zA-Z0-9_]{1,30}$/.test(alias)) {
+    throw new Error(
+      "Alias must be 1-30 characters, alphanumeric and underscores only",
+    );
+  }
+
+  // Get the handler instance to access configuration
+  // const handler = new LnutsHandler();
+
+  // Determine domain and mint URL from configuration or parameters
+  const finalMintUrl = mintUrl;
+  const finalRelays = relays;
+
+  // Create a Nostr kind 9322 event structure
+  const claimEvent = {
+    kind: 9322,
+    pubkey,
+    created_at: Math.floor(Date.now() / 1000),
+    tags: [
+      ["mint", finalMintUrl],
+      ...(finalRelays ? finalRelays.map((r) => ["r", r]) : []),
+    ],
+    content: JSON.stringify({
+      alias: alias,
+    }),
+  };
+
+  return claimEvent;
+}
+
+/**
+ * Posts a claim event to the /api/claims endpoint
+ *
+ * @param event - The signed Nostr kind 9322 claim event
+ * @param domain - The domain to claim the handle on (defaults to LNUTS_DOMAIN env var)
+ * @returns Promise resolving to the claim result
+ */
+export async function postClaimEvent(
+  event: NostrEvent,
+  domain?: string,
+): Promise<{ status: string; message?: string; reason?: string }> {
+  // Determine domain from configuration or parameters
+  const finalDomain = domain;
+
+  try {
+    const response = await fetch(`https://${finalDomain}/api/claims`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(event),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(
+        `HTTP error! status: ${response.status}, message: ${errorText}`,
+      );
+    }
+
+    return await response.json();
+  } catch (error) {
+    console.error("Failed to post claim event:", error);
+    throw new Error(`Failed to post claim event: ${(error as Error).message}`);
+  }
+}
