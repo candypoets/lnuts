@@ -59,7 +59,24 @@ export class LnutsHandler {
         const pendingPayments = this._db
             .prepare("SELECT * FROM payments WHERE status = 'pending' AND mint_quote_id IS NOT NULL")
             .all();
+        const currentTime = Math.floor(Date.now() / 1000);
+        const pollCycleCounter = Math.floor(currentTime / 10);
+        console.log(`Polling ${pendingPayments.length} pending payments (cycle: ${pollCycleCounter})`);
         for (const payment of pendingPayments) {
+            const createdAt = Math.floor(new Date(payment.created_at).getTime() / 1000);
+            const ageInSeconds = currentTime - createdAt;
+            if (ageInSeconds > 100) {
+                continue;
+            }
+            const ageIntervals = Math.floor(ageInSeconds / 10);
+            if (ageIntervals > 0) {
+                const pollFrequency = ageIntervals + 1;
+                if (pollCycleCounter % pollFrequency !== 0) {
+                    console.log(`Skipping payment ${payment.id} (age: ${ageInSeconds}s, frequency: every ${pollFrequency} polls)`);
+                    continue;
+                }
+            }
+            console.log(`Checking payment ${payment.id} (age: ${ageInSeconds}s)`);
             try {
                 const { paid } = await this._mintClient.checkMintQuote(payment.mint_quote_id);
                 if (!paid) {
