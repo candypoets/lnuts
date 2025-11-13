@@ -1,6 +1,6 @@
 import { SimplePool, getPublicKey, finalizeEvent, nip19 } from "nostr-tools";
 import type { Event } from "nostr-tools";
-import { setupDatabase } from "../db/schema";
+import { setupDatabase } from "../db/schema.js";
 import { env } from "../env.js";
 import { randomBytes } from "crypto";
 import { utils } from "nostr-tools";
