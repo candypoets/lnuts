@@ -1,6 +1,6 @@
 // Main handler and middleware - primary API
-import { LnutsHandler as Lnh } from "./handler";
-import type { LnutsOptions as Lno } from "./handler";
+import { LnutsHandler as Lnh } from "./handler.js";
+import type { LnutsOptions as Lno } from "./handler.js";
 
 // Middleware helpers for easy integration
 export {
@@ -12,8 +12,8 @@ export {
   hasLnuts,
 } from "./middleware.js";
 
-import { LnutsHandler } from "./handler";
-import type { LnutsOptions } from "./handler";
+import { LnutsHandler } from "./handler.js";
+import type { LnutsOptions } from "./handler.js";
 
 // Re-export all services for advanced usage
 export * from "./db/schema.js";
