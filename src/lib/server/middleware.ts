@@ -69,7 +69,6 @@ export function createConditionalLnutsMiddleware(
     if (shouldInitialize(event)) {
       event.locals.lnuts = {
         db: handler.db,
-        nostrListener: handler.nostrListener,
         tokenDelivery: handler.tokenDelivery,
         mintClient: handler.mintClient,
         options: handler.options,

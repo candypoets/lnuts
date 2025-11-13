@@ -3,18 +3,30 @@
   "version": "0.1.0",
   "description": "LNURL-pay to Cashu mint bridge with Nostr integration",
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "scripts": {
-    "build": "vite build",
+    "build": "tsc -p tsconfig.build.json --noEmitOnError false",
+    "build:vite": "vite build",
     "dev": "vite dev",
     "preview": "vite preview",
+    "prepublishOnly": "npm run build",
     "examples": "echo 'See examples/ directory for route implementations'"
   },
   "exports": {
-    ".": "./src/lib/server/index.ts",
-    "./utils": "./src/lib/server/utils.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./utils": {
+      "types": "./dist/utils.d.ts",
+      "import": "./dist/utils.js"
+    }
   },
   "files": [
-    "src/lib"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "directories": {
     "example": "examples/"
@@ -26,7 +38,7 @@
     "lnurl",
     "ecash"
   ],
-  "author": "",
+  "author": "CandyPoets",
   "license": "MIT",
   "homepage": "https://github.com/candypoets/lnuts#readme",
   "repository": {
@@ -40,6 +52,7 @@
     "@sveltejs/adapter-node": "^2.0.0",
     "@sveltejs/kit": "^2.0.0",
     "@sveltejs/vite-plugin-svelte": "^3.0.0",
+    "@types/better-sqlite3": "^7.6.0",
     "@types/node": "^20.0.0",
     "prettier": "^3.0.0",
     "prettier-plugin-svelte": "^3.0.0",
@@ -54,5 +67,7 @@
     "zod": "^3.22.0",
     "dotenv": "^16.0.0"
   },
-  "svelte": "./src/lib/server/index.ts"
+  "engines": {
+    "node": ">=16.0.0"
+  }
 }

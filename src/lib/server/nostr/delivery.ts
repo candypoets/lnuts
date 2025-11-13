@@ -1,29 +1,30 @@
 import { SimplePool, getPublicKey, finalizeEvent, nip19 } from "nostr-tools";
 import type { Event } from "nostr-tools";
 import { setupDatabase } from "../db/schema";
-import { env } from "$env/dynamic/private";
+import { env } from "../env.js";
 import { randomBytes } from "crypto";
-import { bytesToHex, hexToBytes } from "nostr-tools/utils";
+import { utils } from "nostr-tools";
+const { bytesToHex, hexToBytes } = utils;
 
-console.log("db", env.LNUTS_DB_PATH);
-const db = setupDatabase(env.LNUTS_DB_PATH || "./data/lnuts.db");
+console.log("db", env.databasePath);
+const db = setupDatabase(env.databasePath);
 const pool = new SimplePool();
 
-let ADMIN_SECRET_KEY;
+let ADMIN_SECRET_KEY: Uint8Array;
 // Get admin key from env for signing events
-if (!env.LNUTS_ADMIN_SECRET_KEY) {
-  throw new Error("LNUTS_ADMIN_SECRET_KEY environment variable is required");
-} else if (env.LNUTS_ADMIN_SECRET_KEY.startsWith("nsec")) {
-  const { type, data } = nip19.decode(env.LNUTS_ADMIN_SECRET_KEY);
-  ADMIN_SECRET_KEY = data;
+if (!env.adminNsec) {
+  throw new Error("LNUTS_ADMIN_NSEC environment variable is required");
+} else if (env.adminNsec.startsWith("nsec")) {
+  const { type, data } = nip19.decode(env.adminNsec);
+  ADMIN_SECRET_KEY = data as Uint8Array;
 } else {
-  ADMIN_SECRET_KEY = hexToBytes(env.LNUTS_ADMIN_SECRET_KEY);
+  ADMIN_SECRET_KEY = hexToBytes(env.adminNsec);
 }
 
 const ADMIN_PUBKEY = getPublicKey(ADMIN_SECRET_KEY);
 
 // Default relays to publish to
-const DEFAULT_RELAYS = env.LNUTS_NOSTR_RELAYS?.split(",") || [
+const DEFAULT_RELAYS = env.defaultRelays || [
   "wss://relay.damus.io",
   "wss://relay.nostr.band",
   "wss://nos.lol",
@@ -138,7 +139,7 @@ export class NostrTokenDelivery {
       pubkey: ADMIN_PUBKEY,
       created_at: Math.floor(Date.now() / 1000),
       tags,
-      content: `Cashu tokens from ${env.LNUTS_DOMAIN || "lnuts"}`,
+      content: `Cashu tokens from ${env.domain || "lnuts"}`,
     };
 
     return finalizeEvent(eventTemplate, ADMIN_SECRET_KEY);
@@ -160,9 +161,12 @@ export class NostrTokenDelivery {
       }
 
       const event = events[0];
+      if (!event) {
+        return [];
+      }
       const relayTags = event.tags.filter((tag) => tag[0] === "relay");
 
-      return relayTags.map((tag) => tag[1]).filter(Boolean);
+      return relayTags.map((tag) => tag[1]).filter(Boolean) as string[];
     } catch (error) {
       console.error(`Failed to get relays for ${pubkey}:`, error);
       return [];

@@ -77,7 +77,11 @@ export async function postClaimEvent(
       );
     }
 
-    return await response.json();
+    return (await response.json()) as {
+      status: string;
+      message?: string;
+      reason?: string;
+    };
   } catch (error) {
     console.error("Failed to post claim event:", error);
     throw new Error(`Failed to post claim event: ${(error as Error).message}`);

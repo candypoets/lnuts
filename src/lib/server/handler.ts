@@ -1,9 +1,8 @@
-import type { Handle } from "@sveltejs/kit";
 import Database from "better-sqlite3";
 import { setupDatabase } from "./db/schema.js";
 import { NostrTokenDelivery } from "./nostr/delivery.js";
 import { CashuMintClient } from "./cashu/client.js";
-import { env } from "$env/dynamic/private";
+import { env } from "./env.js";
 import { validateEvent, verifyEvent } from "nostr-tools";
 import type { Event } from "nostr-tools";
 
@@ -27,16 +26,16 @@ export class LnutsHandler {
 
   constructor(options: LnutsOptions = {}) {
     this._options = {
-      dbPath: options.dbPath || env.LNUTS_DB_PATH || "./data/lnuts.db",
-      mintUrl: options.mintUrl || env.LNUTS_MINT_URL,
+      dbPath: options.dbPath || env.databasePath,
+      mintUrl: options.mintUrl || env.mintUrl,
       nostrRelays: options.nostrRelays ||
-        env.LNUTS_NOSTR_RELAYS?.split(",") || [
+        env.defaultRelays || [
           "wss://relay.damus.io",
           "wss://relay.nostr.band",
           "wss://nos.lol",
         ],
-      adminSecretKey: options.adminSecretKey || env.LNUTS_ADMIN_SECRET_KEY,
-      domain: options.domain || env.LNUTS_DOMAIN || "localhost",
+      adminSecretKey: options.adminSecretKey || env.adminNsec,
+      domain: options.domain || env.domain || "localhost",
       autoStart: options.autoStart ?? true,
     };
 
@@ -101,6 +100,13 @@ export class LnutsHandler {
 
   /**
    * Poll pending payments and check if their MintQuotes are paid
+   *
+   * Progressive polling strategy:
+   * - Requests 0-9s old: check every poll cycle (10s)
+   * - Requests 10-19s old: check every 2nd poll cycle (20s)
+   * - Requests 20-29s old: check every 3rd poll cycle (30s)
+   * - And so on...
+   * - Requests >100s old: never check (abandoned)
    */
   async pollMintQuotes(): Promise<void> {
     // Get all pending payments
@@ -110,7 +116,47 @@ export class LnutsHandler {
       )
       .all() as any[];
 
+    const currentTime = Math.floor(Date.now() / 1000); // Current timestamp in seconds
+    // Use a stable poll cycle counter based on current time and 10-second polling interval
+    const pollCycleCounter = Math.floor(currentTime / 10);
+
+    console.log(
+      `Polling ${pendingPayments.length} pending payments (cycle: ${pollCycleCounter})`,
+    );
+
     for (const payment of pendingPayments) {
+      // Calculate age of the mint request in seconds
+      const createdAt = Math.floor(
+        new Date(payment.created_at).getTime() / 1000,
+      );
+      const ageInSeconds = currentTime - createdAt;
+
+      // Skip if request is too old (>100 seconds)
+      if (ageInSeconds > 100) {
+        continue;
+      }
+
+      // Calculate age in 10-second intervals (demultiplicator)
+      const ageIntervals = Math.floor(ageInSeconds / 10);
+
+      // Progressive polling logic:
+      // - Age 0-9s (interval 0): check every poll
+      // - Age 10-19s (interval 1): check every 2nd poll (when pollCycleCounter % 2 === 0)
+      // - Age 20-29s (interval 2): check every 3rd poll (when pollCycleCounter % 3 === 0), etc.
+      if (ageIntervals > 0) {
+        const pollFrequency = ageIntervals + 1;
+
+        // Skip this poll if it's not the right cycle for this age group
+        if (pollCycleCounter % pollFrequency !== 0) {
+          console.log(
+            `Skipping payment ${payment.id} (age: ${ageInSeconds}s, frequency: every ${pollFrequency} polls)`,
+          );
+          continue;
+        }
+      }
+
+      console.log(`Checking payment ${payment.id} (age: ${ageInSeconds}s)`);
+
       try {
         // Check if invoice is paid
         const { paid } = await this._mintClient.checkMintQuote(
@@ -195,7 +241,10 @@ export class LnutsHandler {
    * Handle function for use in hooks.server.ts
    * This follows the SvelteKit middleware pattern
    */
-  get handle(): Handle {
+  get handle(): (params: {
+    event: { url: URL; request: Request };
+    resolve: (event: { request: Request }) => Response | Promise<Response>;
+  }) => Promise<Response> {
     return async ({ event, resolve }) => {
       const { pathname } = event.url;
 
@@ -203,7 +252,7 @@ export class LnutsHandler {
       const lnurlpMatch = pathname.match(/^\/\.well-known\/lnurlp\/([^/]+)$/);
       if (lnurlpMatch) {
         const alias = lnurlpMatch[1];
-        const result = await this.handleLnurlPayRequest(alias);
+        const result = await this.handleLnurlPayRequest(alias!);
         return new Response(JSON.stringify(result), {
           headers: { "Content-Type": "application/json" },
         });
@@ -218,7 +267,7 @@ export class LnutsHandler {
         const amount = Number(event.url.searchParams.get("amount"));
         const comment = event.url.searchParams.get("comment") || undefined;
 
-        const result = await this.handleLnurlCallback(alias, amount, comment);
+        const result = await this.handleLnurlCallback(alias!, amount, comment);
         return new Response(JSON.stringify(result), {
           headers: { "Content-Type": "application/json" },
         });
@@ -228,7 +277,7 @@ export class LnutsHandler {
       if (pathname === "/api/claims" && event.request.method === "POST") {
         try {
           const claimEvent = await event.request.json();
-          const result = await this.handleClaimEvent(claimEvent);
+          const result = await this.handleClaimEvent(claimEvent as Event);
           return new Response(JSON.stringify(result), {
             headers: { "Content-Type": "application/json" },
           });
@@ -440,7 +489,7 @@ export class LnutsHandler {
         .prepare("SELECT * FROM claims WHERE alias = ?")
         .get(alias);
 
-      if (existingClaim && existingClaim.pubkey !== event.pubkey) {
+      if (existingClaim && (existingClaim as any).pubkey !== event.pubkey) {
         return {
           status: "error",
           reason: `Alias ${alias} is already claimed by another user`,
@@ -448,7 +497,7 @@ export class LnutsHandler {
       }
 
       // If alias is claimed by the same pubkey, update it
-      if (existingClaim && existingClaim.pubkey === event.pubkey) {
+      if (existingClaim && (existingClaim as any).pubkey === event.pubkey) {
         const stmt = this._db.prepare(`
             UPDATE claims
             SET mint_url = ?, relay_url = ?, created_at = ?

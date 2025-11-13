@@ -55,7 +55,7 @@ const migrations = [
   `,
 ];
 
-export function setupDatabase(dbPath: string = "./data") {
+export function setupDatabase(dbPath: string = "./data"): Database.Database {
   console.log("dbPath", dbPath);
   const db = new Database(join(dbPath, "lnuts.db"));
 
