@@ -1,6 +1,6 @@
 {
   "name": "@candypoets/lnuts",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "LNURL-pay to Cashu mint bridge with Nostr integration",
   "type": "module",
   "main": "./dist/index.js",
