@@ -1,10 +1,11 @@
 import Database from "better-sqlite3";
-import { setupDatabase } from "./db/schema.js";
-import { NostrTokenDelivery } from "./nostr/delivery.js";
-import { CashuMintClient } from "./cashu/client.js";
-import { env } from "./env.js";
-import { validateEvent, verifyEvent } from "nostr-tools";
+import { createHash } from "crypto";
 import type { Event } from "nostr-tools";
+import { getPublicKey, nip19, validateEvent, verifyEvent } from "nostr-tools";
+import { CashuMintClient } from "./cashu/client.js";
+import { setupDatabase, type Payment } from "./db/schema.js";
+import { env } from "./env.js";
+import { NostrTokenDelivery } from "./nostr/delivery.js";
 
 import { join } from "path";
 
@@ -23,6 +24,7 @@ export class LnutsHandler {
   private _mintClient: CashuMintClient;
   private _options: Required<LnutsOptions>;
   private _pollingInterval: NodeJS.Timeout | null = null;
+  private _servicePubkey: string = "";
 
   constructor(options: LnutsOptions = {}) {
     this._options = {
@@ -51,13 +53,30 @@ export class LnutsHandler {
       );
     }
 
+    let secretHex = this._options.adminSecretKey;
+    if (secretHex.startsWith("nsec")) {
+      try {
+        const { data } = nip19.decode(secretHex);
+        secretHex = Buffer.from(data as Uint8Array).toString("hex");
+      } catch (e) {
+        console.error("Failed to decode admin nsec:", e);
+      }
+    }
+
+    try {
+      const secretBytes = Buffer.from(secretHex, "hex");
+      this._servicePubkey = getPublicKey(secretBytes);
+    } catch (e) {
+      console.error("Failed to derive service pubkey:", e);
+    }
+
     // Initialize database
     this._db = setupDatabase(join(this._options.dbPath));
 
     // Initialize mint client
     this._mintClient = new CashuMintClient(this._options.mintUrl);
 
-    this._tokenDelivery = new NostrTokenDelivery();
+    this._tokenDelivery = new NostrTokenDelivery(this._options);
 
     // Auto-start services if enabled
     if (this._options.autoStart) {
@@ -114,23 +133,23 @@ export class LnutsHandler {
       .prepare(
         "SELECT * FROM payments WHERE status = 'pending' AND mint_quote_id IS NOT NULL",
       )
-      .all() as any[];
+      .all() as Payment[];
 
     const currentTime = Math.floor(Date.now() / 1000); // Current timestamp in seconds
     // Use a stable poll cycle counter based on current time and 10-second polling interval
     const pollCycleCounter = Math.floor(currentTime / 10);
 
     console.log(
-      `Polling ${pendingPayments.length} pending payments (cycle: ${pollCycleCounter})`,
+      `Polliing ${pendingPayments.length} pending payments (cycle: ${pollCycleCounter})`,
     );
 
     for (const payment of pendingPayments) {
       // Calculate age of the mint request in seconds
       const createdAt = Math.floor(
-        new Date(payment.created_at).getTime() / 1000,
+        new Date(payment.created_at.replace(" ", "T") + "Z").getTime() / 1000,
       );
       const ageInSeconds = currentTime - createdAt;
-
+      console.log(ageInSeconds);
       // Skip if request is too old (>100 seconds)
       if (ageInSeconds > 100) {
         continue;
@@ -160,8 +179,10 @@ export class LnutsHandler {
       try {
         // Check if invoice is paid
         const { paid } = await this._mintClient.checkMintQuote(
-          payment.mint_quote_id,
+          payment.mint_quote_id as string,
         );
+
+        console.log(`Payment ${payment.id} check result: paid=${paid}`);
 
         if (!paid) {
           continue;
@@ -171,19 +192,6 @@ export class LnutsHandler {
           `Invoice paid for payment ${payment.id}, minting tokens...`,
         );
 
-        // Mint tokens
-        const proofs = await this._mintClient.mintTokens(payment.mint_quote_id);
-
-        // Create Cashu token
-        const token = {
-          token: [
-            {
-              mint: payment.mint_url,
-              proofs,
-            },
-          ],
-        };
-
         // Update payment status
         const updateStmt = this._db.prepare(`
           UPDATE payments
@@ -191,7 +199,7 @@ export class LnutsHandler {
           WHERE id = ?
         `);
 
-        updateStmt.run(JSON.stringify(token), payment.id);
+        updateStmt.run("", payment.id);
 
         console.log(`Tokens minted for payment ${payment.id}`);
 
@@ -203,11 +211,8 @@ export class LnutsHandler {
         if (claim) {
           // Deliver tokens via Nostr
           const result = await this._tokenDelivery.deliverTokens(
-            payment.id,
-            token,
+            payment,
             claim.pubkey,
-            payment.amount,
-            "sat",
           );
 
           if (!result.success) {
@@ -266,8 +271,14 @@ export class LnutsHandler {
         const alias = callbackMatch[1];
         const amount = Number(event.url.searchParams.get("amount"));
         const comment = event.url.searchParams.get("comment") || undefined;
+        const nostrParam = event.url.searchParams.get("nostr") || undefined;
 
-        const result = await this.handleLnurlCallback(alias!, amount, comment);
+        const result = await this.handleLnurlCallback(
+          alias!,
+          amount,
+          comment,
+          nostrParam,
+        );
         return new Response(JSON.stringify(result), {
           headers: { "Content-Type": "application/json" },
         });
@@ -304,6 +315,7 @@ export class LnutsHandler {
    * Returns metadata and callback URL
    */
   async handleLnurlPayRequest(alias: string) {
+    console.log("lnurl pay request for ", alias);
     // Look up the alias in claims
     const claim = this._db
       .prepare("SELECT * FROM claims WHERE alias = ?")
@@ -324,13 +336,21 @@ export class LnutsHandler {
       metadata: `[["text/plain", "Pay to ${alias}@${this._options.domain}"], ["text/identifier", "${alias}@${this._options.domain}"]]`,
       tag: "payRequest",
       commentAllowed: 100,
+      allowsNostr: true,
+      nostrPubkey: this._servicePubkey,
     };
   }
 
   /**
    * Handle LNURL-pay callback - generate invoice
    */
-  async handleLnurlCallback(alias: string, amount: number, comment?: string) {
+  async handleLnurlCallback(
+    alias: string,
+    amount: number,
+    comment?: string,
+    nostrParam?: string,
+  ) {
+    console.log("lnurl callback for ", alias, amount);
     // Validate amount
     if (amount < 1000) {
       return {
@@ -358,12 +378,47 @@ export class LnutsHandler {
       };
     }
 
+    let descriptionHash: string | undefined;
+
+    if (nostrParam) {
+      try {
+        const zapEvent = JSON.parse(nostrParam);
+
+        // Validate zap event
+        if (!validateEvent(zapEvent) || !verifyEvent(zapEvent)) {
+          return {
+            status: "error",
+            reason: "Invalid zap request event or signature",
+          };
+        }
+
+        if (zapEvent.kind !== 9734) {
+          return { status: "error", reason: "Invalid zap request kind" };
+        }
+
+        // Validate amount tag
+        const amountTag = zapEvent.tags.find(
+          (t: string[]) => t[0] === "amount",
+        );
+        if (!amountTag || Number(amountTag[1]) !== amount) {
+          return { status: "error", reason: "Amount mismatch in zap request" };
+        }
+
+        // Calculate description hash
+        descriptionHash = createHash("sha256").update(nostrParam).digest("hex");
+      } catch (error) {
+        console.error("Error processing zap request:", error);
+        return { status: "error", reason: "Invalid nostr parameter" };
+      }
+    }
+
     try {
       // Request mint quote from Cashu mint
       const { quoteId, invoice, expiry } =
         await this._mintClient.requestMintQuote(
           Math.floor(amount / 1000), // Convert msats to sats
           "sat",
+          descriptionHash,
         );
 
       const paymentId = quoteId;
@@ -430,10 +485,10 @@ export class LnutsHandler {
       }
 
       // Check event kind
-      if (event.kind !== 9322) {
+      if (event.kind !== 10020) {
         return {
           status: "error",
-          reason: `Invalid event kind: expected 9322, got ${event.kind}`,
+          reason: `Invalid event kind: expected 10020, got ${event.kind}`,
         };
       }
 
@@ -472,6 +527,8 @@ export class LnutsHandler {
       const mintTag = event.tags.find((tag) => tag[0] === "mint");
       const mintUrlTag = mintTag?.[1];
 
+      const pubkeyTag = event.tags.find((tag) => tag[0] === "pubkey");
+      const p2pkTag = pubkeyTag?.[1];
       // use default Mint Url
       const mintUrl = mintUrlTag || this._options.mintUrl;
 
@@ -649,6 +706,6 @@ declare global {
 }
 
 // Export types and classes for convenience
+export * from "./cashu/client.js";
 export * from "./db/schema.js";
 export * from "./nostr/delivery.js";
-export * from "./cashu/client.js";

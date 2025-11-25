@@ -1,9 +1,21 @@
-import { SimplePool, getPublicKey, finalizeEvent, nip19 } from "nostr-tools";
-import type { Event } from "nostr-tools";
-import { setupDatabase } from "../db/schema.js";
-import { env } from "../env.js";
+import { CashuMint, CashuWallet } from "@cashu/cashu-ts";
 import { randomBytes } from "crypto";
-import { utils } from "nostr-tools";
+import type { Event } from "nostr-tools";
+import {
+  SimplePool,
+  finalizeEvent,
+  getPublicKey,
+  nip19,
+  utils,
+} from "nostr-tools";
+import { WebSocket } from "ws";
+import { setupDatabase, type Payment } from "../db/schema.js";
+import { env } from "../env.js";
+// @ts-ignore
+if (!global.WebSocket) {
+  // @ts-ignore
+  global.WebSocket = WebSocket;
+}
 const { bytesToHex, hexToBytes } = utils;
 
 console.log("db", env.databasePath);
@@ -37,33 +49,80 @@ interface TokenDeliveryResult {
 }
 
 export class NostrTokenDelivery {
+  mint: CashuMint;
+  wallet: CashuWallet;
+
+  constructor(options: { mintUrl: string }) {
+    this.mint = new CashuMint(options.mintUrl);
+    this.wallet = new CashuWallet(this.mint, { unit: "sat" });
+  }
+
   /**
    * Deliver Cashu tokens to a recipient npub via kind 9321
    */
   async deliverTokens(
-    paymentId: string,
-    token: any,
+    payment: Payment,
     recipientNpub: string,
-    amount: number,
     unit: string = "sat",
   ): Promise<TokenDeliveryResult> {
     try {
       // Get recipient's preferred relays from their kind 10019 event
-      const recipientRelays = await this.getRecipientRelays(recipientNpub);
+      const { relays: recipientRelays, walletPubkey } =
+        await this.getRecipientWalletInfo(recipientNpub);
+      console.log("Recipient relays:", recipientRelays);
+
+      console.log("Recipient wallet pubkey:", walletPubkey);
+
       const relays =
         recipientRelays.length > 0 ? recipientRelays : DEFAULT_RELAYS;
 
+      console.log("Relays:", relays);
+
+      // Mint tokens
+      const proofs = await this.wallet.mintProofs(payment.amount, payment.id, {
+        p2pk: walletPubkey ? { pubkey: walletPubkey } : undefined,
+      });
+
+      // Create Cashu token
+      const token = {
+        token: [
+          {
+            mint: payment.mint_url,
+            proofs,
+          },
+        ],
+      };
+
       // Create kind 9321 event (Nutzap)
-      const event = this.createNutzapEvent(token, recipientNpub, amount, unit);
+      const event = this.createNutzapEvent(
+        token,
+        recipientNpub,
+        payment.amount,
+        unit,
+      );
+
+      console.log("Event:", event);
 
       // Publish to relays
       const pubs = pool.publish(relays, event);
 
       // Wait for publication to complete
-      await Promise.allSettled(pubs);
+      const results = await Promise.allSettled(pubs);
+
+      const successful = results.filter((r) => r.status === "fulfilled").length;
+
+      if (successful === 0) {
+        const errors = results
+          .filter((r) => r.status === "rejected")
+          .map((r) => (r as PromiseRejectedResult).reason)
+          .join(", ");
+        throw new Error(
+          `Failed to publish to any of the ${relays.length} relays. Errors: ${errors}`,
+        );
+      }
 
       console.log(
-        `Published kind 9321 token event ${event.id} to ${relays.length} relays`,
+        `Published kind 9321 token event ${event.id} to ${successful}/${relays.length} relays`,
       );
 
       // Update payment status to delivered
@@ -72,17 +131,17 @@ export class NostrTokenDelivery {
         SET status = 'delivered', updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
       `);
-      updateStmt.run(paymentId);
+      updateStmt.run(payment.id);
 
       return { success: true, eventId: event.id };
     } catch (error) {
       console.error(
-        `Failed to deliver tokens for payment ${paymentId}:`,
+        `Failed to deliver tokens for payment ${payment.id}:`,
         error,
       );
 
       // Store failed delivery for retry
-      this.storeFailedDelivery(paymentId, token, recipientNpub, error);
+      this.storeFailedDelivery(payment.id, "", recipientNpub, error);
 
       // Update payment status
       const updateStmt = db.prepare(`
@@ -92,7 +151,7 @@ export class NostrTokenDelivery {
       `);
       updateStmt.run(
         error instanceof Error ? error.message : "Delivery failed",
-        paymentId,
+        payment.id,
       );
 
       return {
@@ -112,13 +171,7 @@ export class NostrTokenDelivery {
     unit: string,
   ): Event {
     // Convert token proofs to the format expected in kind 9321
-    const proofs = token.token[0].proofs.map((proof: any) => ({
-      amount: proof.amount,
-      C: proof.C,
-      id: proof.id,
-      secret: proof.secret,
-      dleq: proof.dleq,
-    }));
+    const proofs = token.token[0].proofs;
 
     // Create event tags
     const tags: string[][] = [
@@ -141,14 +194,15 @@ export class NostrTokenDelivery {
       tags,
       content: `Cashu tokens from ${env.domain || "lnuts"}`,
     };
-
     return finalizeEvent(eventTemplate, ADMIN_SECRET_KEY);
   }
 
   /**
    * Get recipient's preferred relays from their kind 10019 event
    */
-  private async getRecipientRelays(pubkey: string): Promise<string[]> {
+  private async getRecipientWalletInfo(
+    pubkey: string,
+  ): Promise<{ relays: string[]; walletPubkey?: string }> {
     try {
       const events = await pool.querySync(DEFAULT_RELAYS, {
         kinds: [10019],
@@ -157,19 +211,24 @@ export class NostrTokenDelivery {
       });
 
       if (events.length === 0) {
-        return [];
+        return { relays: [] };
       }
 
       const event = events[0];
       if (!event) {
-        return [];
+        return { relays: [] };
       }
-      const relayTags = event.tags.filter((tag) => tag[0] === "relay");
 
-      return relayTags.map((tag) => tag[1]).filter(Boolean) as string[];
+      const relayTags = event.tags.filter((tag) => tag[0] === "relay");
+      const relays = relayTags.map((tag) => tag[1]).filter(Boolean) as string[];
+
+      const pTag = event.tags.find((tag) => tag[0] === "p");
+      const walletPubkey = pTag ? pTag[1] : undefined;
+
+      return { relays, walletPubkey };
     } catch (error) {
       console.error(`Failed to get relays for ${pubkey}:`, error);
-      return [];
+      return { relays: [] };
     }
   }
 
@@ -238,11 +297,8 @@ export class NostrTokenDelivery {
 
         // Attempt delivery again
         const result = await this.deliverTokens(
-          delivery.payment_id,
-          JSON.parse(delivery.token_json),
+          payment,
           delivery.recipient_npub,
-          payment.amount,
-          "sat",
         );
 
         if (result.success) {
@@ -305,6 +361,3 @@ export class NostrTokenDelivery {
     );
   }
 }
-
-// Export singleton instance
-export const tokenDelivery = new NostrTokenDelivery();

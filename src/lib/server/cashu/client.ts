@@ -52,6 +52,7 @@ export class CashuMintClient {
   async requestMintQuote(
     amount: number,
     unit: string = this.unit,
+    descriptionHash?: string,
   ): Promise<{
     quoteId: string;
     invoice: string;
@@ -59,7 +60,7 @@ export class CashuMintClient {
   }> {
     await this.ensureMintLoaded();
 
-    const quote = await this.wallet.createMintQuote(amount);
+    const quote = await this.wallet.createMintQuote(amount, descriptionHash);
 
     return {
       quoteId: quote.quote,
@@ -81,6 +82,10 @@ export class CashuMintClient {
 
     const quote = await this.wallet.checkMintQuote(quoteId);
 
+    if (quote.state !== MintQuoteState.PAID) {
+      console.log(`[CashuClient] Quote ${quoteId} state: ${quote.state}`);
+    }
+
     return {
       paid: quote.state === MintQuoteState.PAID,
       expiry: quote.expiry,
@@ -93,7 +98,7 @@ export class CashuMintClient {
    * @param _outputs - Deprecated parameter kept for API compatibility (cashu-ts handles blinding)
    * @returns Minted token signatures
    */
-  async mintTokens(quoteId: string): Promise<Array<Proof>> {
+  async mintTokens(quoteId: string, pubkey?: string): Promise<Array<Proof>> {
     await this.ensureMintLoaded();
 
     // Check quote status first
@@ -105,10 +110,10 @@ export class CashuMintClient {
       );
     }
 
-    // Mint proofs - @cashu/cashu-ts handles the cryptographic operations including blinding
     const proofs = await this.wallet.mintProofs(
       quote.amount as number,
       quote.quote,
+      { p2pk: { pubkey } },
     );
 
     // Map proofs to the expected signature format for compatibility
