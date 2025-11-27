@@ -1,10 +1,5 @@
-import { MintQuoteState } from "@cashu/cashu-ts";
-import {
-  type Proof,
-  type GetInfoResponse,
-  CashuWallet,
-  CashuMint,
-} from "@cashu/cashu-ts";
+import { MintQuoteState, Wallet, Mint } from "@cashu/cashu-ts";
+import { type Proof, type GetInfoResponse } from "@cashu/cashu-ts";
 
 /**
  * CashuMintClient provides a simplified interface to interact with Cashu mints
@@ -16,8 +11,8 @@ import {
  */
 export class CashuMintClient {
   private mintUrl: string;
-  private wallet: CashuWallet;
-  private mint: CashuMint;
+  private wallet: Wallet;
+  private mint: Mint;
   private unit: string;
   private mintLoaded: boolean = false;
 
@@ -29,8 +24,8 @@ export class CashuMintClient {
   constructor(mintUrl: string, unit: string = "sat") {
     this.mintUrl = mintUrl.replace(/\/$/, "");
     this.unit = unit;
-    this.mint = new CashuMint(this.mintUrl);
-    this.wallet = new CashuWallet(this.mint, { unit });
+    this.mint = new Mint(this.mintUrl);
+    this.wallet = new Wallet(this.mint, { unit });
   }
 
   /**
@@ -110,10 +105,11 @@ export class CashuMintClient {
       );
     }
 
-    const proofs = await this.wallet.mintProofs(
+    const proofs = await this.wallet.mintProofsBolt11(
       quote.amount as number,
       quote.quote,
-      { p2pk: { pubkey } },
+      {},
+      pubkey ? { type: "p2pk", options: { pubkey } } : undefined,
     );
 
     // Map proofs to the expected signature format for compatibility
@@ -131,14 +127,14 @@ export class CashuMintClient {
   /**
    * Get the underlying cashu-ts Wallet instance for advanced operations
    */
-  getWallet(): CashuWallet {
+  getWallet(): Wallet {
     return this.wallet;
   }
 
   /**
    * Get the underlying cashu-ts Mint instance for advanced operations
    */
-  getMint(): CashuMint {
+  getMint(): Mint {
     return this.mint;
   }
 }

@@ -5,7 +5,7 @@ An LNURL-pay to Cashu mint bridge with Nostr integration. Allows anyone to claim
 ## Features
 
 - **LNURL-pay Endpoint**: Serve `/.well-known/lnurlp/[alias]` for Lightning payments
-- **Nostr Integration**: Claim addresses via Nostr kind 9322 events
+- **Nostr Integration**: Claim addresses via Nostr kind 10020 events with optional P2PK locking
 - **Cashu Mint Bridge**: Automatically mint Cashu tokens when payments are received
 - **Token Delivery**: Deliver tokens back to users via Nostr kind 9321 events
 - **Automatic Polling**: Continuously polls for paid MintQuotes and delivers tokens
@@ -18,7 +18,7 @@ An LNURL-pay to Cashu mint bridge with Nostr integration. Allows anyone to claim
 User → Lightning Payment → LNURL-pay → Cashu Mint → Nostr Delivery → User
 ```
 
-1. Users claim `npub@domain.com` via Nostr kind 9322 events
+1. Users claim `npub@domain.com` via Nostr kind 10020 events (supports P2PK pubkey for locking proofs)
 2. Payments come in via LNURL-pay endpoint
 3. Cashu mint generates tokens when payment is confirmed
 4. Tokens are delivered back to user via kind 9321 events

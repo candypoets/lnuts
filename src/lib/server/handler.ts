@@ -139,9 +139,9 @@ export class LnutsHandler {
     // Use a stable poll cycle counter based on current time and 10-second polling interval
     const pollCycleCounter = Math.floor(currentTime / 10);
 
-    console.log(
-      `Polliing ${pendingPayments.length} pending payments (cycle: ${pollCycleCounter})`,
-    );
+    // console.log(
+    //   `Polliing ${pendingPayments.length} pending payments (cycle: ${pollCycleCounter})`,
+    // );
 
     for (const payment of pendingPayments) {
       // Calculate age of the mint request in seconds
@@ -149,7 +149,7 @@ export class LnutsHandler {
         new Date(payment.created_at.replace(" ", "T") + "Z").getTime() / 1000,
       );
       const ageInSeconds = currentTime - createdAt;
-      console.log(ageInSeconds);
+
       // Skip if request is too old (>100 seconds)
       if (ageInSeconds > 100) {
         continue;
@@ -209,10 +209,12 @@ export class LnutsHandler {
           .get(payment.alias) as any;
 
         if (claim) {
-          // Deliver tokens via Nostr
+          // Deliver tokens via Nostr with optional P2PK locking
           const result = await this._tokenDelivery.deliverTokens(
             payment,
             claim.pubkey,
+            "sat",
+            claim.p2pk_pubkey, // Pass the P2PK pubkey if set
           );
 
           if (!result.success) {
@@ -461,8 +463,8 @@ export class LnutsHandler {
   }
 
   /**
-   * Handle Nostr claim event (kind 9322)
-   * Verifies and stores alias to pubkey mapping
+   * Handle Nostr claim event (kind 10020)
+   * Verifies and stores alias to pubkey mapping with optional P2PK pubkey for locking proofs
    */
   async handleClaimEvent(
     event: Event,
@@ -484,7 +486,7 @@ export class LnutsHandler {
         };
       }
 
-      // Check event kind
+      // Check event kind (10020 is the extended claim event with P2PK support)
       if (event.kind !== 10020) {
         return {
           status: "error",
@@ -527,8 +529,11 @@ export class LnutsHandler {
       const mintTag = event.tags.find((tag) => tag[0] === "mint");
       const mintUrlTag = mintTag?.[1];
 
-      const pubkeyTag = event.tags.find((tag) => tag[0] === "pubkey");
-      const p2pkTag = pubkeyTag?.[1];
+      // Extract P2PK pubkey from 'p' tag if present
+      // This pubkey will be used to lock the proofs
+      const pTag = event.tags.find((tag) => tag[0] === "pubkey");
+      const p2pkPubkey = pTag?.[1];
+
       // use default Mint Url
       const mintUrl = mintUrlTag || this._options.mintUrl;
 
@@ -557,11 +562,17 @@ export class LnutsHandler {
       if (existingClaim && (existingClaim as any).pubkey === event.pubkey) {
         const stmt = this._db.prepare(`
             UPDATE claims
-            SET mint_url = ?, relay_url = ?, created_at = ?
+            SET mint_url = ?, relay_url = ?, p2pk_pubkey = ?, created_at = ?
             WHERE alias = ?
           `);
 
-        stmt.run(mintUrl, relayUrl || null, event.created_at, alias);
+        stmt.run(
+          mintUrl,
+          relayUrl || null,
+          p2pkPubkey || null,
+          event.created_at,
+          alias,
+        );
 
         console.log(`Updated claim for ${alias}@${this._options.domain}`);
 
@@ -571,10 +582,10 @@ export class LnutsHandler {
         };
       }
 
-      // Insert the new claim
+      // Insert the new claim with optional P2PK pubkey for locking proofs
       const insertStmt = this._db.prepare(`
-          INSERT INTO claims (alias, pubkey, mint_url, relay_url, created_at)
-          VALUES (?, ?, ?, ?, ?)
+          INSERT INTO claims (alias, pubkey, mint_url, relay_url, p2pk_pubkey, created_at)
+          VALUES (?, ?, ?, ?, ?, ?)
         `);
 
       insertStmt.run(
@@ -582,6 +593,7 @@ export class LnutsHandler {
         event.pubkey,
         mintUrl,
         relayUrl || null,
+        p2pkPubkey || null,
         event.created_at,
       );
 

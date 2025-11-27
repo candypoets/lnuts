@@ -8,11 +8,13 @@ const migrations = [
     pubkey TEXT NOT NULL,
     mint_url TEXT NOT NULL,
     relay_url TEXT,
+    p2pk_pubkey TEXT,
     created_at INTEGER NOT NULL,
     claimed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
 
   CREATE INDEX IF NOT EXISTS idx_claims_pubkey ON claims(pubkey);
+  CREATE INDEX IF NOT EXISTS idx_claims_p2pk_pubkey ON claims(p2pk_pubkey);
   `,
 
   `
@@ -74,6 +76,8 @@ export type Claim = {
   alias: string;
   pubkey: string;
   mint_url: string;
+  relay_url?: string | null;
+  p2pk_pubkey?: string | null;
   created_at: number;
   claimed_at: string;
 };

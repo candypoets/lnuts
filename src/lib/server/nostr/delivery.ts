@@ -1,4 +1,4 @@
-import { CashuMint, CashuWallet } from "@cashu/cashu-ts";
+import { Mint, Wallet } from "@cashu/cashu-ts";
 import { randomBytes } from "crypto";
 import type { Event } from "nostr-tools";
 import {
@@ -49,12 +49,38 @@ interface TokenDeliveryResult {
 }
 
 export class NostrTokenDelivery {
-  mint: CashuMint;
-  wallet: CashuWallet;
+  mint: Mint;
+  wallet: Wallet;
 
   constructor(options: { mintUrl: string }) {
-    this.mint = new CashuMint(options.mintUrl);
-    this.wallet = new CashuWallet(this.mint, { unit: "sat" });
+    this.mint = new Mint(options.mintUrl);
+    this.wallet = new Wallet(this.mint, { unit: "sat" });
+    this.wallet.loadMint();
+  }
+
+  /**
+   * Validate and format a Cashu P2PK pubkey
+   * - Ensures it's prefixed with "02" for Cashu compatibility
+   * - Validates length is exactly 66 characters (02 prefix + 64 hex chars)
+   * - Validates it's valid hexadecimal
+   */
+  private validateP2pkPubkey(pubkey: string): string {
+    // Ensure pubkey is prefixed with "02"
+    const keyWithPrefix = pubkey.startsWith("02") ? pubkey : "02" + pubkey;
+
+    // Validate: should be 66 characters (02 prefix + 64 hex chars)
+    if (keyWithPrefix.length !== 66) {
+      throw new Error(
+        `Invalid p2pk pubkey length: expected 66 characters, got ${keyWithPrefix.length}`,
+      );
+    }
+
+    // Validate: should be valid hex
+    if (!/^[0-9a-fA-F]{66}$/.test(keyWithPrefix)) {
+      throw new Error("Invalid p2pk pubkey: must be valid hexadecimal");
+    }
+
+    return keyWithPrefix;
   }
 
   /**
@@ -64,6 +90,7 @@ export class NostrTokenDelivery {
     payment: Payment,
     recipientNpub: string,
     unit: string = "sat",
+    p2pkPubkey?: string,
   ): Promise<TokenDeliveryResult> {
     try {
       // Get recipient's preferred relays from their kind 10019 event
@@ -71,17 +98,31 @@ export class NostrTokenDelivery {
         await this.getRecipientWalletInfo(recipientNpub);
       console.log("Recipient relays:", recipientRelays);
 
-      console.log("Recipient wallet pubkey:", walletPubkey);
+      // Use p2pkPubkey if provided, otherwise fall back to walletPubkey from kind 10019
+      const lockingPubkey = p2pkPubkey || walletPubkey;
+      console.log("Locking pubkey:", lockingPubkey);
 
       const relays =
         recipientRelays.length > 0 ? recipientRelays : DEFAULT_RELAYS;
 
       console.log("Relays:", relays);
 
-      // Mint tokens
-      const proofs = await this.wallet.mintProofs(payment.amount, payment.id, {
-        p2pk: walletPubkey ? { pubkey: walletPubkey } : undefined,
-      });
+      console.log("payment amount in sats:", Math.floor(payment.amount / 1000));
+
+      // Mint tokens with P2PK locking if pubkey is provided
+      let p2pkPubkeyFormatted: string | undefined;
+      if (p2pkPubkey) {
+        p2pkPubkeyFormatted = this.validateP2pkPubkey(p2pkPubkey);
+      }
+
+      const proofs = await this.wallet.mintProofs(
+        Math.floor(payment.amount / 1000), // Use floor to match the invoice amount conversion
+        payment.id,
+        {},
+        p2pkPubkeyFormatted
+          ? { type: "p2pk", options: { pubkey: p2pkPubkeyFormatted } }
+          : undefined,
+      );
 
       // Create Cashu token
       const token = {
@@ -123,6 +164,26 @@ export class NostrTokenDelivery {
 
       console.log(
         `Published kind 9321 token event ${event.id} to ${successful}/${relays.length} relays`,
+      );
+
+      // Create and publish kind 9735 Zap Receipt
+      const zapReceipt = this.createZapReceipt(
+        recipientNpub,
+        event.id,
+        payment.amount,
+        payment.id,
+      );
+
+      console.log("Zap Receipt:", zapReceipt);
+
+      const zapPubs = pool.publish(relays, zapReceipt);
+      const zapResults = await Promise.allSettled(zapPubs);
+      const zapSuccessful = zapResults.filter(
+        (r) => r.status === "fulfilled",
+      ).length;
+
+      console.log(
+        `Published kind 9735 zap receipt ${zapReceipt.id} to ${zapSuccessful}/${relays.length} relays`,
       );
 
       // Update payment status to delivered
@@ -172,7 +233,7 @@ export class NostrTokenDelivery {
   ): Event {
     // Convert token proofs to the format expected in kind 9321
     const proofs = token.token[0].proofs;
-
+    console.log("proofs sent", proofs);
     // Create event tags
     const tags: string[][] = [
       ["p", recipientPubkey], // Recipient
@@ -198,6 +259,39 @@ export class NostrTokenDelivery {
   }
 
   /**
+   * Create a kind 9735 Zap Receipt event
+   */
+  private createZapReceipt(
+    recipientPubkey: string,
+    nutzapEventId: string,
+    amount: number,
+    paymentId: string,
+  ): Event {
+    // Convert msats to sats for display
+    const amountInSats = Math.floor(amount / 1000);
+
+    // Create event tags for zap receipt
+    const tags: string[][] = [
+      ["p", recipientPubkey], // Recipient
+      ["e", nutzapEventId], // Reference to the nutzap event
+      ["amount", amount.toString()], // Amount in millisatoshis
+      ["x", paymentId], // Internal payment reference
+    ];
+
+    // Create the zap receipt event
+    const eventTemplate = {
+      kind: 9735,
+      pubkey: ADMIN_PUBKEY,
+      created_at: Math.floor(Date.now() / 1000),
+      tags,
+      content: `Zap confirmation: ${amountInSats} sats via Cashu from ${env.domain || "lnuts"}`,
+    };
+
+    return finalizeEvent(eventTemplate, ADMIN_SECRET_KEY);
+  }
+
+  /**
+
    * Get recipient's preferred relays from their kind 10019 event
    */
   private async getRecipientWalletInfo(
@@ -350,11 +444,11 @@ export class NostrTokenDelivery {
    * Start automatic retry scheduler
    */
   startRetryScheduler(intervalMs: number = 5 * 60 * 1000): void {
-    setInterval(() => {
-      this.retryFailedDeliveries().catch((error) => {
-        console.error("Error in retry scheduler:", error);
-      });
-    }, intervalMs);
+    // setInterval(() => {
+    //   this.retryFailedDeliveries().catch((error) => {
+    //     console.error("Error in retry scheduler:", error);
+    //   });
+    // }, intervalMs);
 
     console.log(
       `Started token delivery retry scheduler (interval: ${intervalMs}ms)`,

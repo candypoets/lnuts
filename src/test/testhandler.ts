@@ -212,13 +212,13 @@ describe("LnutsHandler", () => {
         id: "testid",
         pubkey: "testpubkey",
         created_at: Math.floor(Date.now() / 1000),
-        kind: 9734, // Assuming zap request kind or similar; adjust based on actual
+        kind: 10020, // Extended claim event with P2PK support
         tags: [
           ["relay", "wss://test.relay"],
           ["mint", TEST_MINT_URL],
-          ["alias", "testalias"],
+          ["p", "test-p2pk-pubkey"], // Optional P2PK pubkey for locking proofs
         ],
-        content: "Claim testalias",
+        content: JSON.stringify({ alias: "testalias" }),
         sig: "validsig",
       };
 
@@ -253,9 +253,9 @@ describe("LnutsHandler", () => {
         id: "testid",
         pubkey: "testpubkey",
         created_at: Math.floor(Date.now() / 1000),
-        kind: 9734,
+        kind: 10020,
         tags: [],
-        content: "",
+        content: JSON.stringify({ alias: "testalias" }),
         sig: "validsig",
       };
 
@@ -272,9 +272,9 @@ describe("LnutsHandler", () => {
         id: "testid",
         pubkey: "testpubkey",
         created_at: Math.floor(Date.now() / 1000),
-        kind: 9734,
-        tags: [["alias", "testalias"]],
-        content: "",
+        kind: 10020,
+        tags: [["mint", TEST_MINT_URL]],
+        content: JSON.stringify({ alias: "testalias" }),
         sig: "validsig",
       };
 
