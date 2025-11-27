@@ -8,7 +8,7 @@
     "declarationMap": false,
     "sourceMap": false,
     "outDir": "./dist",
-    "rootDir": "./src/lib/server",
+    "rootDir": "./src",
     "removeComments": true,
     "strict": false,
     "noImplicitAny": false,
@@ -25,14 +25,12 @@
     "isolatedModules": false,
     "noResolve": false
   },
-  "include": ["src/lib/server/**/*"],
+  "include": ["src/**/*"],
   "exclude": [
     "node_modules",
     "dist",
     "**/*.test.ts",
     "**/*.spec.ts",
-    ".svelte-kit",
-    "src/routes",
-    "src/app.html"
+    ".svelte-kit"
   ]
 }

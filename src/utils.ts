@@ -1,6 +1,19 @@
 // import { env } from "$env/dynamic/private";
-import { nip19, type NostrEvent, type UnsignedEvent } from "nostr-tools";
+import { type NostrEvent, type UnsignedEvent } from "nostr-tools";
 // import { LnutsHandler } from "./handler.js";
+
+/**
+ * Type definition for an alias/claim record
+ */
+export interface Alias {
+  alias: string;
+  pubkey: string;
+  mint_url: string;
+  relays: string[];
+  p2pk_pubkey?: string;
+  created_at: number;
+  updated_at: number;
+}
 
 /**
  * Constructs an unsigned Nostr kind 10020 claim event for a handle
@@ -91,5 +104,48 @@ export async function postClaimEvent(
   } catch (error) {
     console.error("Failed to post claim event:", error);
     throw new Error(`Failed to post claim event: ${(error as Error).message}`);
+  }
+}
+
+/**
+ * Queries existing claims for a given public key
+ *
+ * @param pubkey - The public key to query claims for
+ * @param domain - The domain to query (defaults to LNUTS_DOMAIN env var)
+ * @returns Promise resolving to the query result with aliases array
+ */
+export async function queryExistingClaim(
+  pubkey: string,
+  domain?: string,
+): Promise<{
+  status: string;
+  data?: Alias[];
+  reason?: string;
+}> {
+  // Determine domain from configuration or parameters
+  const finalDomain = domain;
+
+  try {
+    const response = await fetch(
+      `https://${finalDomain}/api/aliases?pubkey=${encodeURIComponent(pubkey)}`,
+      {
+        method: "GET",
+        headers: {
+          "Content-Type": "application/json",
+        },
+      },
+    );
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(
+        `HTTP error! status: ${response.status}, message: ${errorText}`,
+      );
+    }
+
+    return (await response.json()) as any;
+  } catch (error) {
+    console.error("Failed to query existing claims:", error);
+    throw new Error(`Failed to query claims: ${(error as Error).message}`);
   }
 }

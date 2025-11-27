@@ -1,0 +1,80 @@
+import type { Database } from "better-sqlite3";
+import type { PaymentData } from "../../types/index.js";
+
+export function createPaymentQueries(db: Database) {
+  return {
+    getById(id: string): PaymentData | undefined {
+      return db.prepare("SELECT * FROM payments WHERE id = ?").get(id) as
+        | PaymentData
+        | undefined;
+    },
+
+    getByAlias(alias: string): PaymentData[] {
+      return db
+        .prepare("SELECT * FROM payments WHERE alias = ?")
+        .all(alias) as PaymentData[];
+    },
+
+    getPending(): PaymentData[] {
+      return db
+        .prepare(
+          "SELECT * FROM payments WHERE status = 'pending' AND mint_quote_id IS NOT NULL",
+        )
+        .all() as PaymentData[];
+    },
+
+    getMinted(): PaymentData[] {
+      return db
+        .prepare("SELECT * FROM payments WHERE status = 'minted'")
+        .all() as PaymentData[];
+    },
+
+    create(payment: {
+      id: string;
+      alias: string;
+      invoice: string;
+      amount: number;
+      mint_url: string;
+      mint_quote_id: string;
+      status: "pending" | "minted" | "delivered" | "failed";
+      payment_hash?: string;
+    }): void {
+      const stmt = db.prepare(`
+        INSERT INTO payments (id, alias, invoice, amount, mint_url, mint_quote_id, status, payment_hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      stmt.run(
+        payment.id,
+        payment.alias,
+        payment.invoice,
+        payment.amount,
+        payment.mint_url,
+        payment.mint_quote_id,
+        payment.status,
+        payment.payment_hash || null,
+      );
+    },
+
+    updateStatus(
+      id: string,
+      status: "pending" | "minted" | "delivered" | "failed",
+      tokenJson?: string,
+      error?: unknown,
+    ): void {
+      const stmt = db.prepare(`
+        UPDATE payments
+        SET status = ?, token_json = ?, failure_reason = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `);
+
+      const failureReason =
+        error instanceof Error ? error.message : error ? String(error) : null;
+      stmt.run(status, tokenJson || null, failureReason, id);
+    },
+
+    delete(id: string): boolean {
+      const result = db.prepare("DELETE FROM payments WHERE id = ?").run(id);
+      return result.changes > 0;
+    },
+  };
+}
