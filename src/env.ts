@@ -31,8 +31,6 @@ export class Environment {
       LNUTS_PORT: process.env.LNUTS_PORT || "3000",
       NODE_ENV: process.env.NODE_ENV || "development",
     };
-
-    console.log("this.env", this.env, process.env);
   }
 
   public static getInstance(): Environment {
