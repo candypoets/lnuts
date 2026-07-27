@@ -15,6 +15,13 @@ export function createClaimQueries(db: Database) {
         .all(pubkey) as ClaimData[];
     },
 
+    getDeletedAt(pubkey: string): number | undefined {
+      const result = db
+        .prepare("SELECT deleted_at FROM claim_tombstones WHERE pubkey = ?")
+        .get(pubkey) as { deleted_at: number } | undefined;
+      return result?.deleted_at;
+    },
+
     exists(alias: string): boolean {
       const result = db.prepare("SELECT 1 FROM claims WHERE alias = ?").get(alias);
       return !!result;
@@ -60,10 +67,54 @@ export function createClaimQueries(db: Database) {
       );
     },
 
-    delete(alias: string, pubkey: string): boolean {
-      const result = db.prepare("DELETE FROM claims WHERE alias = ? AND pubkey = ?")
-        .run(alias, pubkey);
-      return result.changes > 0;
+    rename(
+      currentAlias: string,
+      pubkey: string,
+      newAlias: string,
+      updates: {
+        mint_url: string;
+        relay_url?: string | null;
+        p2pk_pubkey?: string | null;
+        created_at: number;
+      },
+    ): boolean {
+      const result = db
+        .prepare(`
+          UPDATE claims
+          SET alias = ?, mint_url = ?, relay_url = ?,
+              p2pk_pubkey = ?, created_at = ?
+          WHERE alias = ? AND pubkey = ?
+        `)
+        .run(
+          newAlias,
+          updates.mint_url,
+          updates.relay_url || null,
+          updates.p2pk_pubkey || null,
+          updates.created_at,
+          currentAlias,
+          pubkey,
+        );
+      return result.changes === 1;
+    },
+
+    delete(alias: string, pubkey: string, deletedAt: number): boolean {
+      return db.transaction(() => {
+        const result = db
+          .prepare("DELETE FROM claims WHERE alias = ? AND pubkey = ?")
+          .run(alias, pubkey);
+
+        if (result.changes !== 1) {
+          return false;
+        }
+
+        db.prepare(`
+          INSERT INTO claim_tombstones (pubkey, deleted_at)
+          VALUES (?, ?)
+          ON CONFLICT(pubkey) DO UPDATE SET
+            deleted_at = MAX(claim_tombstones.deleted_at, excluded.deleted_at)
+        `).run(pubkey, deletedAt);
+        return true;
+      })();
     },
   };
 }

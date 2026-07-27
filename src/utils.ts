@@ -1,6 +1,4 @@
-// import { env } from "$env/dynamic/private";
 import { type NostrEvent, type UnsignedEvent } from "nostr-tools";
-// import { LnutsHandler } from "./handler.js";
 
 /**
  * Type definition for an alias/claim record
@@ -9,83 +7,86 @@ export interface Alias {
   alias: string;
   pubkey: string;
   mint_url: string;
-  relays: string[];
-  p2pk_pubkey?: string;
+  relay_url?: string | null;
+  p2pk_pubkey?: string | null;
   created_at: number;
-  updated_at: number;
+  claimed_at?: string;
+  lightningAddress?: string;
+  lnurlpUrl?: string;
+  lnurl?: string;
 }
 
-/**
- * Constructs an unsigned Nostr kind 10020 claim event for a handle
- *
- * @param alias - The alias to claim (e.g., 'alice')
- * @param pubkey - The public key of the user claiming the alias
- * @param mintUrl - The Cashu mint URL to associate with the claim
- * @param relays - Optional list of relay URLs
- * @param p2pkPubkey - Optional P2PK pubkey to lock proofs to
- * @returns The claim event structure ready for signing
- */
-export function constructClaimEvent(
+export interface ClaimResult {
+  status: "success" | "error";
+  message?: string;
+  reason?: string;
+}
+
+export interface ClaimRequest {
+  alias: string;
+  mintUrl: string;
+  p2pkPubkey?: string;
+}
+
+export function constructClaimRequest(
   alias: string,
-  pubkey: string,
   mintUrl: string,
-  relays?: string[],
   p2pkPubkey?: string,
-): UnsignedEvent {
-  // Validate the alias is a proper npub
+): ClaimRequest {
   if (!/^[a-zA-Z0-9_]{1,30}$/.test(alias)) {
     throw new Error(
       "Alias must be 1-30 characters, alphanumeric and underscores only",
     );
   }
 
-  // Get the handler instance to access configuration
-  // const handler = new LnutsHandler();
-
-  // Determine domain and mint URL from configuration or parameters
-  const finalRelays = relays;
-
-  // Create a Nostr kind 10020 event structure (extended claim with P2PK support)
-  const claimEvent = {
-    kind: 10020,
-    pubkey,
-    created_at: Math.floor(Date.now() / 1000),
-    tags: [
-      ["mint", mintUrl],
-      ...(finalRelays ? finalRelays.map((r) => ["r", r]) : []),
-      ...(p2pkPubkey ? [["pubkey", p2pkPubkey]] : []), // Add p tag for P2PK pubkey if specified
-    ],
-    content: JSON.stringify({
-      alias: alias,
-    }),
+  return {
+    alias,
+    mintUrl,
+    ...(p2pkPubkey ? { p2pkPubkey } : {}),
   };
-
-  return claimEvent;
 }
 
 /**
- * Posts a claim event to the /api/claims endpoint
- *
- * @param event - The signed Nostr kind 10020 claim event
- * @param domain - The domain to claim the handle on (defaults to LNUTS_DOMAIN env var)
- * @returns Promise resolving to the claim result
+ * Constructs the NIP-98 event that authorizes a claim request.
+ * The returned event must be signed before calling postClaimRequest.
  */
-export async function postClaimEvent(
-  event: NostrEvent,
-  domain?: string,
-): Promise<{ status: string; message?: string; reason?: string }> {
-  // Determine domain from configuration or parameters
-  const finalDomain = domain;
+export async function constructClaimAuthorizationEvent(
+  request: ClaimRequest,
+  pubkey: string,
+  url: string,
+): Promise<UnsignedEvent> {
+  const payload = JSON.stringify(request);
+  const payloadHash = await sha256Hex(payload);
 
-  console.log(finalDomain);
+  return {
+    kind: 27235,
+    pubkey,
+    created_at: Math.floor(Date.now() / 1000),
+    tags: [
+      ["u", url],
+      ["method", "POST"],
+      ["payload", payloadHash],
+    ],
+    content: "",
+  };
+}
 
+/**
+ * Posts a claim request using a signed NIP-98 authorization event.
+ */
+export async function postClaimRequest(
+  request: ClaimRequest,
+  authorizationEvent: NostrEvent,
+  url: string,
+): Promise<ClaimResult> {
   try {
-    const response = await fetch(`https://${finalDomain}/api/claims`, {
+    const response = await fetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        Authorization: `Nostr ${encodeBase64(JSON.stringify(authorizationEvent))}`,
       },
-      body: JSON.stringify(event),
+      body: JSON.stringify(request),
     });
 
     if (!response.ok) {
@@ -95,14 +96,12 @@ export async function postClaimEvent(
       );
     }
 
-    return (await response.json()) as {
-      status: string;
-      message?: string;
-      reason?: string;
-    };
+    return (await response.json()) as ClaimResult;
   } catch (error) {
-    console.error("Failed to post claim event:", error);
-    throw new Error(`Failed to post claim event: ${(error as Error).message}`);
+    console.error("Failed to post claim request:", error);
+    throw new Error(
+      `Failed to post claim request: ${(error as Error).message}`,
+    );
   }
 }
 
@@ -110,23 +109,20 @@ export async function postClaimEvent(
  * Queries existing claims for a given public key
  *
  * @param pubkey - The public key to query claims for
- * @param domain - The domain to query (defaults to LNUTS_DOMAIN env var)
+ * @param domain - Optional domain or absolute base URL. Omit for the current origin.
  * @returns Promise resolving to the query result with aliases array
  */
 export async function queryExistingClaim(
   pubkey: string,
   domain?: string,
 ): Promise<{
-  status: string;
+  status: "success" | "error";
   data?: Alias[];
   reason?: string;
 }> {
-  // Determine domain from configuration or parameters
-  const finalDomain = domain;
-
   try {
     const response = await fetch(
-      `https://${finalDomain}/api/aliases?pubkey=${encodeURIComponent(pubkey)}`,
+      apiUrl(`/api/aliases?pubkey=${encodeURIComponent(pubkey)}`, domain),
       {
         method: "GET",
         headers: {
@@ -142,9 +138,37 @@ export async function queryExistingClaim(
       );
     }
 
-    return (await response.json()) as any;
+    return (await response.json()) as {
+      status: "success" | "error";
+      data?: Alias[];
+      reason?: string;
+    };
   } catch (error) {
     console.error("Failed to query existing claims:", error);
     throw new Error(`Failed to query claims: ${(error as Error).message}`);
   }
+}
+
+function apiUrl(path: string, domain?: string): string {
+  if (!domain) return path;
+
+  const baseUrl = /^https?:\/\//i.test(domain) ? domain : `https://${domain}`;
+  return `${baseUrl.replace(/\/+$/, "")}${path}`;
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const hash = await globalThis.crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(value),
+  );
+  return Array.from(new Uint8Array(hash), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+function encodeBase64(value: string): string {
+  const bytes = new TextEncoder().encode(value);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return globalThis.btoa(binary);
 }

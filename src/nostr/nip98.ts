@@ -3,18 +3,19 @@ import {
   verifyEvent,
   type Event,
 } from "nostr-tools";
+import { createHash } from "crypto";
 
 const NIP98_KIND = 27235;
 const DEFAULT_MAX_AGE_SECONDS = 60;
 
 export class Nip98AuthError extends Error {}
 
-export function authenticateNip98Request(
+export async function authenticateNip98Request(
   request: Request,
   expectedUrl: string,
   now = Math.floor(Date.now() / 1000),
   maxAgeSeconds = DEFAULT_MAX_AGE_SECONDS,
-): Event {
+): Promise<Event> {
   const authorization = request.headers.get("authorization");
   const match = authorization?.match(/^Nostr\s+(.+)$/i);
 
@@ -54,6 +55,20 @@ export function authenticateNip98Request(
     methodTag[1]?.toUpperCase() !== request.method.toUpperCase()
   ) {
     throw new Nip98AuthError("NIP-98 method does not match the request method");
+  }
+
+  if (["POST", "PUT", "PATCH"].includes(request.method.toUpperCase())) {
+    const payload = Buffer.from(await request.clone().arrayBuffer());
+    const expectedPayloadHash = createHash("sha256")
+      .update(payload)
+      .digest("hex");
+    const payloadTag = event.tags.find((tag) => tag[0] === "payload");
+
+    if (!payloadTag || payloadTag[1] !== expectedPayloadHash) {
+      throw new Nip98AuthError(
+        "NIP-98 payload hash does not match the request body",
+      );
+    }
   }
 
   return event;

@@ -16,6 +16,11 @@ const migrations = [
 
   CREATE INDEX IF NOT EXISTS idx_claims_pubkey ON claims(pubkey);
   CREATE INDEX IF NOT EXISTS idx_claims_p2pk_pubkey ON claims(p2pk_pubkey);
+
+  CREATE TABLE IF NOT EXISTS claim_tombstones (
+    pubkey TEXT PRIMARY KEY,
+    deleted_at INTEGER NOT NULL
+  );
   `,
 
   `
@@ -27,35 +32,19 @@ const migrations = [
     status TEXT DEFAULT 'pending',
     mint_url TEXT NOT NULL,
     recipient_pubkey TEXT,
+    locking_pubkey TEXT,
     payment_hash TEXT,
     mint_quote_id TEXT,
+    mint_quote_expiry INTEGER,
     token_json TEXT,
     failure_reason TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (alias) REFERENCES claims(alias)
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
 
   CREATE INDEX IF NOT EXISTS idx_payments_alias ON payments(alias);
   CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(status);
   CREATE INDEX IF NOT EXISTS idx_payments_payment_hash ON payments(payment_hash);
-  `,
-
-  `
-  CREATE TABLE IF NOT EXISTS failed_deliveries (
-    id TEXT PRIMARY KEY,
-    payment_id TEXT NOT NULL,
-    token_json TEXT NOT NULL,
-    recipient_npub TEXT NOT NULL,
-    failure_reason TEXT,
-    retry_count INTEGER DEFAULT 0,
-    next_retry_at TIMESTAMP,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (payment_id) REFERENCES payments(id)
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_failed_deliveries_retry ON failed_deliveries(next_retry_at);
-  CREATE INDEX IF NOT EXISTS idx_failed_deliveries_recipient ON failed_deliveries(recipient_npub);
   `,
 ];
 
@@ -75,11 +64,21 @@ export function setupDatabase(
     db.exec(migration);
   }
 
+  // Delivery retries were removed in v0.2.0. Dropping this obsolete child table
+  // also allows old payment tables to be rebuilt without their claims FK.
+  db.exec("DROP TABLE IF EXISTS failed_deliveries");
+
   const paymentColumns = db
     .prepare("PRAGMA table_info(payments)")
     .all() as Array<{ name: string }>;
   if (!paymentColumns.some((column) => column.name === "recipient_pubkey")) {
     db.exec("ALTER TABLE payments ADD COLUMN recipient_pubkey TEXT");
+  }
+  if (!paymentColumns.some((column) => column.name === "locking_pubkey")) {
+    db.exec("ALTER TABLE payments ADD COLUMN locking_pubkey TEXT");
+  }
+  if (!paymentColumns.some((column) => column.name === "mint_quote_expiry")) {
+    db.exec("ALTER TABLE payments ADD COLUMN mint_quote_expiry INTEGER");
   }
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_payments_recipient_pubkey ON payments(recipient_pubkey)",
@@ -91,15 +90,106 @@ export function setupDatabase(
     )
     WHERE recipient_pubkey IS NULL
   `);
+  db.exec(`
+    UPDATE payments
+    SET locking_pubkey = COALESCE(
+      (
+        SELECT claims.p2pk_pubkey
+        FROM claims
+        WHERE claims.alias = payments.alias
+      ),
+      recipient_pubkey
+    )
+    WHERE locking_pubkey IS NULL
+  `);
+
+  removePaymentsClaimForeignKey(db);
+
+  // Older versions allowed several aliases per pubkey. Keep the most recently
+  // signed claim and release the remaining aliases before enforcing 1:1.
+  db.exec(`
+    DELETE FROM claims
+    WHERE rowid NOT IN (
+      SELECT newest.rowid
+      FROM claims AS newest
+      WHERE newest.rowid = (
+        SELECT candidate.rowid
+        FROM claims AS candidate
+        WHERE candidate.pubkey = newest.pubkey
+        ORDER BY candidate.created_at DESC, candidate.claimed_at DESC,
+                 candidate.alias ASC
+        LIMIT 1
+      )
+    )
+  `);
+  db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_pubkey_unique ON claims(pubkey)",
+  );
 
   return db;
+}
+
+function removePaymentsClaimForeignKey(db: Database.Database): void {
+  const foreignKeys = db
+    .prepare("PRAGMA foreign_key_list(payments)")
+    .all() as Array<{ table: string }>;
+
+  if (!foreignKeys.some((foreignKey) => foreignKey.table === "claims")) {
+    return;
+  }
+
+  db.pragma("foreign_keys = OFF");
+  try {
+    db.transaction(() => {
+      db.exec(`
+        ALTER TABLE payments RENAME TO payments_with_claim_fk;
+
+        CREATE TABLE payments (
+          id TEXT PRIMARY KEY,
+          alias TEXT NOT NULL,
+          invoice TEXT NOT NULL,
+          amount INTEGER NOT NULL,
+          status TEXT DEFAULT 'pending',
+          mint_url TEXT NOT NULL,
+          recipient_pubkey TEXT,
+          locking_pubkey TEXT,
+          payment_hash TEXT,
+          mint_quote_id TEXT,
+          mint_quote_expiry INTEGER,
+          token_json TEXT,
+          failure_reason TEXT,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
+        INSERT INTO payments (
+          id, alias, invoice, amount, status, mint_url, recipient_pubkey,
+          locking_pubkey, payment_hash, mint_quote_id, mint_quote_expiry,
+          token_json, failure_reason, created_at, updated_at
+        )
+        SELECT
+          id, alias, invoice, amount, status, mint_url, recipient_pubkey,
+          locking_pubkey, payment_hash, mint_quote_id, mint_quote_expiry,
+          token_json, failure_reason, created_at, updated_at
+        FROM payments_with_claim_fk;
+
+        DROP TABLE payments_with_claim_fk;
+
+        CREATE INDEX idx_payments_alias ON payments(alias);
+        CREATE INDEX idx_payments_status ON payments(status);
+        CREATE INDEX idx_payments_payment_hash ON payments(payment_hash);
+        CREATE INDEX idx_payments_recipient_pubkey ON payments(recipient_pubkey);
+      `);
+    })();
+  } finally {
+    db.pragma("foreign_keys = ON");
+  }
 }
 
 export type Claim = {
   alias: string;
   pubkey: string;
   mint_url: string;
-  recipient_pubkey: string;
   relay_url?: string | null;
   p2pk_pubkey?: string | null;
   created_at: number;
@@ -111,10 +201,13 @@ export type Payment = {
   alias: string;
   invoice: string;
   amount: number;
-  status: "pending" | "paid" | "minted" | "delivered" | "failed";
+  status: "pending" | "minted" | "expired" | "failed";
   mint_url: string;
+  recipient_pubkey: string | null;
+  locking_pubkey: string | null;
   payment_hash: string | null;
   mint_quote_id: string | null;
+  mint_quote_expiry: number | null;
   token_json: string | null;
   failure_reason: string | null;
   created_at: string;

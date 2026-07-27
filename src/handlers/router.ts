@@ -1,8 +1,11 @@
 import type { Handle } from "@sveltejs/kit";
 import type { Database } from "better-sqlite3";
 import { bech32 } from "@scure/base";
-import { nip19, type Event } from "nostr-tools";
-import { createClaimHandlers } from "./claims.js";
+import { nip19 } from "nostr-tools";
+import {
+  createClaimHandlers,
+  type ClaimRequestData,
+} from "./claims.js";
 import { createLnurlHandlers } from "./lnurl.js";
 import type { LnutsOptions } from "../types/index.js";
 import { createDebugPage } from "../ui/debug.js";
@@ -140,27 +143,68 @@ export function createRouter(deps: RouterDeps): Handle {
       );
     }
 
-    // Handle claim event submission
+    // Create, update, or rename the NIP-98 signer's handle.
     if (pathname === "/api/claims" && event.request.method === "POST") {
       try {
-        const claimEvent = (await event.request.json()) as Event;
-        const result = await claimHandlers.handleClaimEvent(claimEvent);
+        const publicRequestUrl = new URL(
+          `${event.url.pathname}${event.url.search}`,
+          deps.options.baseUrl,
+        ).toString();
+        const authEvent = await authenticateNip98Request(
+          event.request,
+          publicRequestUrl,
+        );
+        const requestData =
+          (await event.request.json()) as ClaimRequestData;
+        const result = await claimHandlers.handleClaimRequest(
+          authEvent.pubkey,
+          requestData,
+          authEvent.created_at,
+        );
 
-        const status = result.status === "error" ? 400 : 200;
-        return new Response(JSON.stringify(result), {
-          status,
-          headers: { "Content-Type": "application/json" },
-        });
+        return jsonResponse(result, result.status === "error" ? 400 : 200);
       } catch (error) {
-        return new Response(
-          JSON.stringify({
-            status: "error",
-            reason: "Invalid request body",
-          }),
-          {
-            status: 400,
-            headers: { "Content-Type": "application/json" },
-          },
+        if (error instanceof Nip98AuthError) {
+          return nip98UnauthorizedResponse(error);
+        }
+
+        return jsonResponse(
+          { status: "error", reason: "Invalid request body" },
+          400,
+        );
+      }
+    }
+
+    // Delete the signer's active handle. Historical payments retain their
+    // recipient_pubkey and remain available from /api/proofs.
+    const deleteClaimMatch = pathname.match(/^\/api\/claims\/([^/]+)$/);
+    if (deleteClaimMatch && event.request.method === "DELETE") {
+      try {
+        const publicRequestUrl = new URL(
+          `${event.url.pathname}${event.url.search}`,
+          deps.options.baseUrl,
+        ).toString();
+        const authEvent = await authenticateNip98Request(
+          event.request,
+          publicRequestUrl,
+        );
+        const alias = decodeURIComponent(deleteClaimMatch[1]);
+        const result = await claimHandlers.deleteAlias(
+          authEvent.pubkey,
+          alias,
+          authEvent.created_at,
+        );
+
+        return jsonResponse(result, result.status === "success" ? 200 : 403);
+      } catch (error) {
+        if (error instanceof Nip98AuthError) {
+          return nip98UnauthorizedResponse(error);
+        }
+
+        console.error("Failed to delete alias:", error);
+        return jsonResponse(
+          { status: "error", reason: "Failed to delete alias" },
+          500,
         );
       }
     }
@@ -172,7 +216,7 @@ export function createRouter(deps: RouterDeps): Handle {
           `${event.url.pathname}${event.url.search}`,
           deps.options.baseUrl,
         ).toString();
-        const authEvent = authenticateNip98Request(
+        const authEvent = await authenticateNip98Request(
           event.request,
           publicRequestUrl,
         );
@@ -216,18 +260,7 @@ export function createRouter(deps: RouterDeps): Handle {
         });
       } catch (error) {
         if (error instanceof Nip98AuthError) {
-          return new Response(
-            JSON.stringify({ status: "error", reason: error.message }),
-            {
-              status: 401,
-              headers: {
-                "Content-Type": "application/json",
-                "Cache-Control": "no-store",
-                "WWW-Authenticate": "Nostr",
-                "X-Content-Type-Options": "nosniff",
-              },
-            },
-          );
+          return nip98UnauthorizedResponse(error);
         }
 
         console.error("Failed to return claimable proofs:", error);
@@ -337,6 +370,21 @@ function jsonResponse(data: unknown, status = 200): Response {
       "X-Content-Type-Options": "nosniff",
     },
   });
+}
+
+function nip98UnauthorizedResponse(error: Nip98AuthError): Response {
+  return new Response(
+    JSON.stringify({ status: "error", reason: error.message }),
+    {
+      status: 401,
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "WWW-Authenticate": "Nostr",
+        "X-Content-Type-Options": "nosniff",
+      },
+    },
+  );
 }
 
 function encodeLnurl(url: string): string {

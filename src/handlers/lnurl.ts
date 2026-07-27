@@ -92,7 +92,9 @@ export function createLnurlHandlers(deps: LnurlHandlerDeps) {
           amount,
           mint_url: claim.mint_url,
           recipient_pubkey: claim.pubkey,
+          locking_pubkey: claim.p2pk_pubkey || claim.pubkey,
           mint_quote_id: quote.quote,
+          mint_quote_expiry: quote.expiry,
           status: "pending",
         });
 

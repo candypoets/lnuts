@@ -20,6 +20,7 @@ export { createPaymentQueries } from "./db/queries/payments.js";
 
 // Handler exports
 export { createClaimHandlers } from "./handlers/claims.js";
+export type { ClaimRequestData } from "./handlers/claims.js";
 export { createLnurlHandlers } from "./handlers/lnurl.js";
 export { createRouter } from "./handlers/router.js";
 

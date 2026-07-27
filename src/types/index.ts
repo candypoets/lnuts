@@ -25,11 +25,13 @@ export interface PaymentData {
   alias: string;
   invoice: string;
   amount: number;
-  status: 'pending' | 'minted' | 'delivered' | 'failed';
+  status: 'pending' | 'minted' | 'expired' | 'failed';
   mint_url: string;
   recipient_pubkey: string;
+  locking_pubkey?: string;
   payment_hash?: string;
   mint_quote_id?: string;
+  mint_quote_expiry?: number;
   token_json?: string;
   failure_reason?: string;
   created_at: string;

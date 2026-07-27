@@ -1,8 +1,6 @@
 import type { Database } from "better-sqlite3";
-import type { Event } from "nostr-tools";
-import { validateEvent, verifyEvent } from "nostr-tools";
 import { createClaimQueries } from "../db/queries/claims.js";
-import { validateAlias } from "../nostr/validation.js";
+import { validateAlias, validateP2pkPubkey } from "../nostr/validation.js";
 import type { LnutsOptions, ApiResponse, ClaimData } from "../types/index.js";
 import { normalizeMintUrl } from "../services/wallet-provider.js";
 
@@ -11,64 +9,45 @@ export interface ClaimHandlerDeps {
   options: Required<LnutsOptions>;
 }
 
+export interface ClaimRequestData {
+  alias: string;
+  mintUrl: string;
+  p2pkPubkey?: string;
+}
+
 export function createClaimHandlers(deps: ClaimHandlerDeps) {
   const claims = createClaimQueries(deps.db);
 
   return {
-    /**
-     * Handle Nostr claim event (kind 10020)
-     * Verifies and stores alias to pubkey mapping with optional P2PK pubkey for locking proofs
-     */
-    async handleClaimEvent(event: Event): Promise<ApiResponse> {
+    async handleClaimRequest(
+      pubkey: string,
+      requestData: ClaimRequestData,
+      createdAt: number,
+    ): Promise<ApiResponse> {
       try {
-        // Validate event structure
-        if (!validateEvent(event)) {
-          return { status: "error", reason: "Invalid event structure" };
-        }
-
-        // Verify event signature
-        if (!verifyEvent(event)) {
-          return { status: "error", reason: "Invalid event signature" };
-        }
-
-        // Check event kind (10020 is the extended claim event with P2PK support)
-        if (event.kind !== 10020) {
-          return {
-            status: "error",
-            reason: `Invalid event kind: expected 10020, got ${event.kind}`,
-          };
-        }
-
-        // Parse and validate content
-        const validation = validateClaimContent(event.content);
+        const validation = validateClaimRequest(requestData);
         if (!validation.valid) {
           return { status: "error", reason: validation.reason };
         }
 
-        const { alias } = validation.data!;
+        const { alias, mintUrl: requestedMintUrl } = validation.data!;
+        let { p2pkPubkey } = validation.data!;
 
-        // Extract tags
-        const relayTag = event.tags.find((tag) => tag[0] === "relay");
-        const relayUrl = relayTag?.[1];
-
-        const mintTag = event.tags.find((tag) => tag[0] === "mint");
-        const mintUrlTag = mintTag?.[1];
-
-        // Extract P2PK pubkey from 'pubkey' tag if present
-        // This pubkey will be used to lock the proofs
-        const pTag = event.tags.find((tag) => tag[0] === "pubkey");
-        const p2pkPubkey = pTag?.[1];
-
-        if (!mintUrlTag) {
-          return {
-            status: "error",
-            reason: "A mint URL must be specified in the mint tag",
-          };
+        if (p2pkPubkey) {
+          try {
+            p2pkPubkey = validateP2pkPubkey(p2pkPubkey);
+          } catch (error) {
+            return {
+              status: "error",
+              reason:
+                error instanceof Error ? error.message : "Invalid P2PK pubkey",
+            };
+          }
         }
 
         let mintUrl: string;
         try {
-          mintUrl = normalizeMintUrl(mintUrlTag);
+          mintUrl = normalizeMintUrl(requestedMintUrl);
         } catch (error) {
           return {
             status: "error",
@@ -76,41 +55,84 @@ export function createClaimHandlers(deps: ClaimHandlerDeps) {
           };
         }
 
-        // Check if alias is already claimed by someone else
+        const deletedAt = claims.getDeletedAt(pubkey);
+        if (deletedAt !== undefined && createdAt <= deletedAt) {
+          return {
+            status: "error",
+            reason: "Claim must be newer than the last handle deletion",
+          };
+        }
+
+        // The alias itself must be available or already owned by this signer.
         const existingClaim = claims.getByAlias(alias);
 
-        if (existingClaim && existingClaim.pubkey !== event.pubkey) {
+        if (existingClaim && existingClaim.pubkey !== pubkey) {
           return {
             status: "error",
             reason: `Alias ${alias} is already claimed by another user`,
           };
         }
 
-        // If alias is claimed by the same pubkey, update it
-        if (existingClaim && existingClaim.pubkey === event.pubkey) {
-          claims.update(alias, {
+        const currentClaim = claims.getByPubkey(pubkey)[0];
+
+        if (currentClaim) {
+          if (createdAt <= currentClaim.created_at) {
+            return {
+              status: "error",
+              reason: "Claim update must be newer than the current claim",
+            };
+          }
+
+          if (currentClaim.alias === alias) {
+            claims.update(alias, {
+              mint_url: mintUrl,
+              relay_url: null,
+              p2pk_pubkey: p2pkPubkey || null,
+              created_at: createdAt,
+            });
+
+            console.log(`Updated claim for ${alias}@${deps.options.domain}`);
+
+            return {
+              status: "success",
+              message: `Alias ${alias}@${deps.options.domain} updated successfully`,
+            };
+          }
+
+          const renamed = claims.rename(currentClaim.alias, pubkey, alias, {
             mint_url: mintUrl,
-            relay_url: relayUrl || null,
+            relay_url: null,
             p2pk_pubkey: p2pkPubkey || null,
-            created_at: event.created_at,
+            created_at: createdAt,
           });
 
-          console.log(`Updated claim for ${alias}@${deps.options.domain}`);
+          if (!renamed) {
+            return {
+              status: "error",
+              reason: `Failed to change alias ${currentClaim.alias} to ${alias}`,
+            };
+          }
+
+          console.log(
+            `Changed claim ${currentClaim.alias}@${deps.options.domain} to ${alias}@${deps.options.domain}`,
+          );
 
           return {
             status: "success",
-            message: `Alias ${alias}@${deps.options.domain} updated successfully`,
+            message:
+              `Alias changed from ${currentClaim.alias}@${deps.options.domain} ` +
+              `to ${alias}@${deps.options.domain}`,
           };
         }
 
-        // Insert the new claim with optional P2PK pubkey for locking proofs
+        // Insert the pubkey's first active alias.
         claims.create({
           alias,
-          pubkey: event.pubkey,
+          pubkey,
           mint_url: mintUrl,
-          relay_url: relayUrl || undefined,
+          relay_url: undefined,
           p2pk_pubkey: p2pkPubkey || undefined,
-          created_at: event.created_at,
+          created_at: createdAt,
         });
 
         console.log(`Successfully claimed ${alias}@${deps.options.domain}`);
@@ -120,10 +142,13 @@ export function createClaimHandlers(deps: ClaimHandlerDeps) {
           message: `Alias ${alias}@${deps.options.domain} claimed successfully`,
         };
       } catch (error) {
-        console.error("Error processing claim event:", error);
+        console.error("Error processing claim request:", error);
         return {
           status: "error",
-          reason: error instanceof Error ? error.message : "Unknown error processing claim",
+          reason:
+            error instanceof Error
+              ? error.message
+              : "Unknown error processing claim",
         };
       }
     },
@@ -131,7 +156,11 @@ export function createClaimHandlers(deps: ClaimHandlerDeps) {
     /**
      * Delete a claimed alias
      */
-    async deleteAlias(pubkey: string, alias: string): Promise<ApiResponse> {
+    async deleteAlias(
+      pubkey: string,
+      alias: string,
+      deletedAt: number,
+    ): Promise<ApiResponse> {
       try {
         const existingClaim = claims.getByAlias(alias);
 
@@ -142,7 +171,8 @@ export function createClaimHandlers(deps: ClaimHandlerDeps) {
           };
         }
 
-        const deleted = claims.delete(alias, pubkey);
+        const deletionTimestamp = Math.max(deletedAt, existingClaim.created_at);
+        const deleted = claims.delete(alias, pubkey, deletionTimestamp);
 
         if (!deleted) {
           return {
@@ -151,7 +181,9 @@ export function createClaimHandlers(deps: ClaimHandlerDeps) {
           };
         }
 
-        console.log(`Successfully deleted alias ${alias}@${deps.options.domain}`);
+        console.log(
+          `Successfully deleted alias ${alias}@${deps.options.domain}`,
+        );
         return {
           status: "success",
           message: `Alias ${alias}@${deps.options.domain} deleted successfully`,
@@ -160,7 +192,10 @@ export function createClaimHandlers(deps: ClaimHandlerDeps) {
         console.error("Error deleting alias:", error);
         return {
           status: "error",
-          reason: error instanceof Error ? error.message : "Unknown error deleting alias",
+          reason:
+            error instanceof Error
+              ? error.message
+              : "Unknown error deleting alias",
         };
       }
     },
@@ -168,7 +203,9 @@ export function createClaimHandlers(deps: ClaimHandlerDeps) {
     /**
      * Query aliases by public key
      */
-    async queryAliasByPubkey(pubkey: string): Promise<ApiResponse<ClaimData[]>> {
+    async queryAliasByPubkey(
+      pubkey: string,
+    ): Promise<ApiResponse<ClaimData[]>> {
       try {
         const userClaims = claims.getByPubkey(pubkey);
 
@@ -180,7 +217,10 @@ export function createClaimHandlers(deps: ClaimHandlerDeps) {
         console.error("Error querying aliases:", error);
         return {
           status: "error",
-          reason: error instanceof Error ? error.message : "Unknown error querying aliases",
+          reason:
+            error instanceof Error
+              ? error.message
+              : "Unknown error querying aliases",
         };
       }
     },
@@ -207,45 +247,45 @@ export function createClaimHandlers(deps: ClaimHandlerDeps) {
         console.error("Error getting alias:", error);
         return {
           status: "error",
-          reason: error instanceof Error ? error.message : "Unknown error getting alias",
+          reason:
+            error instanceof Error
+              ? error.message
+              : "Unknown error getting alias",
         };
       }
     },
   };
 }
 
-/**
- * Validate claim event content
- */
-function validateClaimContent(content: string): {
+function validateClaimRequest(requestData: unknown): {
   valid: boolean;
   reason?: string;
-  data?: { alias: string };
+  data?: ClaimRequestData;
 } {
-  try {
-    const claimData = JSON.parse(content);
-
-    // Validate claim data structure
-    if (!claimData.alias || typeof claimData.alias !== "string") {
-      return {
-        valid: false,
-        reason: "Missing or invalid alias in event content",
-      };
-    }
-
-    // Validate alias format
-    if (!validateAlias(claimData.alias)) {
-      return {
-        valid: false,
-        reason: "Alias must be 1-30 characters, alphanumeric and underscores only",
-      };
-    }
-
-    return { valid: true, data: { alias: claimData.alias } };
-  } catch {
+  if (!requestData || typeof requestData !== "object") {
     return {
       valid: false,
-      reason: "Invalid JSON content",
+      reason: "Invalid claim request",
     };
   }
+
+  const data = requestData as Partial<ClaimRequestData>;
+  if (!data.alias || typeof data.alias !== "string") {
+    return { valid: false, reason: "Missing or invalid alias" };
+  }
+  if (!validateAlias(data.alias)) {
+    return {
+      valid: false,
+      reason:
+        "Alias must be 1-30 characters, alphanumeric and underscores only",
+    };
+  }
+  if (!data.mintUrl || typeof data.mintUrl !== "string") {
+    return { valid: false, reason: "Missing or invalid mintUrl" };
+  }
+  if (data.p2pkPubkey !== undefined && typeof data.p2pkPubkey !== "string") {
+    return { valid: false, reason: "Invalid p2pkPubkey" };
+  }
+
+  return { valid: true, data: data as ClaimRequestData };
 }

@@ -110,11 +110,11 @@ export function createDebugPage(): string {
     <div class="grid">
       <div class="stack">
         <section class="panel">
-          <h2>Your claimed names</h2>
+          <h2>Your claimed name</h2>
           <label for="pubkey">Nostr public key (npub or 64-character hex)</label>
           <div class="row">
             <input id="pubkey" autocomplete="off" spellcheck="false" placeholder="npub1… or hex pubkey">
-            <button id="load" type="button">Load names</button>
+            <button id="load" type="button">Load name</button>
           </div>
           <div class="button-row">
             <button id="connect" class="secondary" type="button">Use Nostr extension</button>
@@ -193,7 +193,7 @@ export function createDebugPage(): string {
       if (!claims.length) {
         const empty = document.createElement('div');
         empty.className = 'empty';
-        empty.textContent = 'No claimed names found for this public key.';
+        empty.textContent = 'No claimed name found for this public key.';
         root.append(empty);
         return;
       }
@@ -227,7 +227,7 @@ export function createDebugPage(): string {
         const body = await response.json();
         if (!response.ok || body.status !== 'success') throw new Error(body.reason || 'Request failed');
         renderClaims(body.data || []);
-        setMessage('identity-message', (body.data || []).length + ' claimed name(s) found.', 'success');
+        setMessage('identity-message', (body.data || []).length ? 'Claimed name found.' : 'No claimed name found.', 'success');
       } catch (error) {
         renderClaims([]);
         setMessage('identity-message', error.message, 'error');

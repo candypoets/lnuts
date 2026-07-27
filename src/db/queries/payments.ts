@@ -54,16 +54,18 @@ export function createPaymentQueries(db: Database) {
       amount: number;
       mint_url: string;
       recipient_pubkey: string;
+      locking_pubkey?: string;
       mint_quote_id: string;
-      status: "pending" | "minted" | "delivered" | "failed";
+      mint_quote_expiry?: number;
+      status: "pending" | "minted" | "expired" | "failed";
       payment_hash?: string;
     }): void {
       const stmt = db.prepare(`
         INSERT INTO payments (
           id, alias, invoice, amount, mint_url, recipient_pubkey,
-          mint_quote_id, status, payment_hash
+          locking_pubkey, mint_quote_id, mint_quote_expiry, status, payment_hash
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       stmt.run(
         payment.id,
@@ -72,7 +74,9 @@ export function createPaymentQueries(db: Database) {
         payment.amount,
         payment.mint_url,
         payment.recipient_pubkey,
+        payment.locking_pubkey || payment.recipient_pubkey,
         payment.mint_quote_id,
+        payment.mint_quote_expiry || null,
         payment.status,
         payment.payment_hash || null,
       );
@@ -80,7 +84,7 @@ export function createPaymentQueries(db: Database) {
 
     updateStatus(
       id: string,
-      status: "pending" | "minted" | "delivered" | "failed",
+      status: "pending" | "minted" | "expired" | "failed",
       tokenJson?: string,
       error?: unknown,
     ): void {
@@ -93,6 +97,14 @@ export function createPaymentQueries(db: Database) {
       const failureReason =
         error instanceof Error ? error.message : error ? String(error) : null;
       stmt.run(status, tokenJson || null, failureReason, id);
+    },
+
+    updateQuoteExpiry(id: string, expiry: number): void {
+      db.prepare(`
+        UPDATE payments
+        SET mint_quote_expiry = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(expiry, id);
     },
 
     delete(id: string): boolean {

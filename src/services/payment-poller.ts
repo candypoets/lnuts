@@ -1,7 +1,6 @@
 import type { Database } from "better-sqlite3";
 import { MintQuoteState } from "@cashu/cashu-ts";
 import { createPaymentQueries } from "../db/queries/payments.js";
-import { createClaimQueries } from "../db/queries/claims.js";
 import type { PaymentData } from "../types/index.js";
 import { validateP2pkPubkey } from "../nostr/validation.js";
 import type { WalletProvider } from "./wallet-provider.js";
@@ -16,30 +15,47 @@ export function createPaymentPoller(options: PaymentPollerOptions) {
   let interval: NodeJS.Timeout | null = null;
   const { db, walletProvider, intervalMs = 1000 } = options;
   const payments = createPaymentQueries(db);
-  const claims = createClaimQueries(db);
 
   async function pollOnce() {
     const pendingPayments = payments.getPending();
     const currentTime = Math.floor(Date.now() / 1000);
-    const pollCycleCounter = Math.floor(currentTime / 10);
 
     for (const payment of pendingPayments) {
-      if (!shouldPoll(payment, currentTime, pollCycleCounter)) continue;
+      if (!shouldPoll(payment, currentTime)) continue;
 
       try {
-        await processPayment(payment);
+        await processPayment(payment, currentTime);
       } catch (error) {
         console.error(`Failed to process payment ${payment.id}:`, error);
-        payments.updateStatus(payment.id, "failed", undefined, error);
+        // Leave the quote pending. Network and mint errors are retryable until
+        // the mint's own expiry says the invoice can no longer be paid.
       }
     }
   }
 
-  async function processPayment(payment: PaymentData) {
+  async function processPayment(payment: PaymentData, currentTime: number) {
     const wallet = await walletProvider.getWallet(payment.mint_url);
 
     // Check quote status with cashu-ts
     const quote = await wallet.checkMintQuoteBolt11(payment.mint_quote_id!);
+    if (
+      Number.isSafeInteger(quote.expiry) &&
+      quote.expiry !== payment.mint_quote_expiry
+    ) {
+      payments.updateQuoteExpiry(payment.id, quote.expiry);
+    }
+
+    if (quote.state === MintQuoteState.UNPAID) {
+      const expiry = quote.expiry || payment.mint_quote_expiry;
+      if (expiry && currentTime >= expiry) {
+        payments.updateStatus(payment.id, "expired");
+        console.log(`Mint quote expired for payment ${payment.id}`);
+        return;
+      }
+
+      console.log(`Payment ${payment.id} state: ${quote.state}`);
+      return;
+    }
 
     if (quote.state !== MintQuoteState.PAID) {
       console.log(`Payment ${payment.id} state: ${quote.state}`);
@@ -48,21 +64,14 @@ export function createPaymentPoller(options: PaymentPollerOptions) {
 
     console.log(`Invoice paid for payment ${payment.id}, minting tokens...`);
 
-    // Get claim for P2PK pubkey if needed
-    const claim = claims.getByAlias(payment.alias);
+    const lockingPubkey = payment.locking_pubkey || payment.recipient_pubkey;
 
-    const lockingPubkey = claim?.p2pk_pubkey || claim?.pubkey;
-
-    // Mint tokens with optional P2PK locking
-    let p2pkOptions: any = undefined;
-    if (lockingPubkey) {
-      try {
-        const formattedPubkey = validateP2pkPubkey(lockingPubkey);
-        p2pkOptions = { type: "p2pk", options: { pubkey: formattedPubkey } };
-      } catch (e) {
-        console.warn("Invalid P2PK pubkey, minting without locking:", e);
-      }
-    }
+    // Proofs must always be locked to the key snapshotted with the invoice.
+    const formattedPubkey = validateP2pkPubkey(lockingPubkey);
+    const p2pkOptions = {
+      type: "p2pk" as const,
+      options: { pubkey: formattedPubkey },
+    };
 
     console.log("payment amount in sats:", Math.floor(payment.amount / 1000));
 
@@ -94,7 +103,6 @@ export function createPaymentPoller(options: PaymentPollerOptions) {
   function shouldPoll(
     payment: PaymentData,
     currentTime: number,
-    pollCycleCounter: number,
   ): boolean {
     // Calculate age of the payment in seconds
     const createdAt = Math.floor(
@@ -102,28 +110,18 @@ export function createPaymentPoller(options: PaymentPollerOptions) {
     );
     const ageInSeconds = currentTime - createdAt;
 
-    // Skip if request is too old (>100 seconds)
-    if (ageInSeconds > 100) {
-      return false;
+    // Always perform a final status check at or after the mint's expiry.
+    if (
+      payment.mint_quote_expiry &&
+      currentTime >= payment.mint_quote_expiry
+    ) {
+      return true;
     }
 
-    // Progressive polling logic:
-    // - Age 0-9s (interval 0): check every poll
-    // - Age 10-19s (interval 1): check every 2nd poll (when pollCycleCounter % 2 === 0)
-    // - Age 20-29s (interval 2): check every 3rd poll (when pollCycleCounter % 3 === 0), etc.
-    const ageIntervals = Math.floor(ageInSeconds / 10);
-
-    if (ageIntervals > 0) {
-      const pollFrequency = ageIntervals + 1;
-
-      // Skip this poll if it's not the right cycle for this age group
-      if (pollCycleCounter % pollFrequency !== 0) {
-        console.log(
-          `Skipping payment ${payment.id} (age: ${ageInSeconds}s, frequency: every ${pollFrequency} polls)`,
-        );
-        return false;
-      }
-    }
+    // Poll quickly while the payer is active, then back off until expiry.
+    const pollEverySeconds =
+      ageInSeconds < 10 ? 1 : ageInSeconds < 60 ? 5 : 30;
+    if (currentTime % pollEverySeconds !== 0) return false;
 
     console.log(`Checking payment ${payment.id} (age: ${ageInSeconds}s)`);
     return true;

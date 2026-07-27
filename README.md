@@ -9,7 +9,7 @@ resulting ecash through a NIP-98-authenticated endpoint.
 ## Features
 
 - **LNURL-pay Endpoint**: Serve `/.well-known/lnurlp/[alias]` for Lightning payments
-- **Nostr Integration**: Claim addresses via Nostr kind 10020 events with optional P2PK locking
+- **Nostr Integration**: Claim and manage handles through NIP-98 authentication
 - **Cashu Mint Bridge**: Automatically mint Cashu tokens when payments are received
 - **Recipient-selected mints**: Each claimed address chooses its own Cashu mint
 - **Private proof retrieval**: Owners pull proofs through NIP-98 HTTP authentication
@@ -23,7 +23,7 @@ resulting ecash through a NIP-98-authenticated endpoint.
 User → Lightning Payment → LNURL-pay → Cashu Mint → Authenticated proof API → User
 ```
 
-1. Users claim `npub@domain.com` via Nostr kind 10020 events and select a Cashu mint
+1. Each pubkey claims one `npub@domain.com` handle through NIP-98 HTTP authentication
 2. Payments come in via LNURL-pay endpoint using an invoice from that mint
 3. The selected Cashu mint generates tokens when payment is confirmed
 4. Tokens remain on the server until the recipient requests `GET /api/proofs`
@@ -91,7 +91,7 @@ The simplest way to add lnuts to your SvelteKit app:
 
 ```typescript
 // src/hooks.server.ts
-import { createLnutsMiddleware } from '@candypoets/lnuts/server';
+import { createLnutsMiddleware } from "@candypoets/lnuts/server";
 
 export const handle = createLnutsMiddleware();
 ```
@@ -100,30 +100,31 @@ export const handle = createLnutsMiddleware();
 
 ```typescript
 // src/hooks.server.ts
-import { sequence } from '@sveltejs/kit/hooks';
-import { withLnuts } from '@candypoets/lnuts/server';
+import { sequence } from "@sveltejs/kit/hooks";
+import { withLnuts } from "@candypoets/lnuts/server";
 
 const myAuthMiddleware = async ({ event, resolve }) => {
   // Your auth logic
   return resolve(event);
 };
 
-export const handle = sequence(
-  withLnuts(),
-  myAuthMiddleware
-);
+export const handle = sequence(withLnuts(), myAuthMiddleware);
 ```
 
 ### 3. Create Required Routes
 
 LNURL-pay endpoints are automatically handled by the middleware at:
+
 - `GET /.well-known/lnurlp/[alias]` - Returns LNURL metadata
 - `GET /.well-known/lnurlp/[alias]/callback` - Generates Lightning invoice
 
 API endpoints for managing claims:
-- `POST /api/claims` - Submit a Nostr event to claim an alias
+
+- `POST /api/claims` - Claim, update, or change the signer's handle
+- `DELETE /api/claims/[alias]` - Delete the signer's handle with NIP-98 auth
 - `GET /api/claims/[alias]` - Get information about a specific alias
-- `GET /api/aliases?pubkey=[pubkey]` - Query all aliases owned by a public key
+- `GET /api/aliases?pubkey=[pubkey]` - Query the active handle for a public key
+- `GET /api/proofs?since=[timestamp]` - Retrieve the signer's proofs with NIP-98 auth
 - `GET /api/lnuts/status` - Non-secret diagnostics data when the UI is enabled
 - `GET /lnuts` - Built-in diagnostics UI when enabled
 
@@ -134,8 +135,8 @@ All routes are automatically handled by the middleware - no additional route fil
 ### Express Server Integration
 
 ```javascript
-import express from 'express';
-import { createExpressMiddleware } from '@candypoets/lnuts/server';
+import express from "express";
+import { createExpressMiddleware } from "@candypoets/lnuts/server";
 
 const app = express();
 const port = 3000;
@@ -144,15 +145,17 @@ const port = 3000;
 app.use(express.json());
 
 // Apply lnuts middleware - it handles all routes automatically
-app.use(createExpressMiddleware({
-  // Optional: override environment variables
-  domain: 'mydomain.com',
-  adminSecretKey: process.env.LNUTS_ADMIN_SECRET_KEY
-}));
+app.use(
+  createExpressMiddleware({
+    // Optional: override environment variables
+    domain: "mydomain.com",
+    adminSecretKey: process.env.LNUTS_ADMIN_SECRET_KEY,
+  }),
+);
 
 // Your other routes
-app.get('/', (req, res) => {
-  res.send('Hello World!');
+app.get("/", (req, res) => {
+  res.send("Hello World!");
 });
 
 app.listen(port, () => {
@@ -168,13 +171,13 @@ All routes are automatically handled by the middleware - no additional configura
 
 ```typescript
 interface LnutsOptions {
-  dbPath?: string;           // SQLite file or containing directory
-  nostrRelays?: string[];    // Nostr relays to connect to
-  adminSecretKey?: string;   // Nostr private key for signing events (required)
-  domain?: string;           // Domain name for LNURL metadata
-  baseUrl?: string;          // Public origin, including scheme
-  debugUi?: boolean;         // Serve /lnuts and its status endpoint
-  autoStart?: boolean;       // Whether to auto-start services (default: true)
+  dbPath?: string; // SQLite file or containing directory
+  nostrRelays?: string[]; // Nostr relays to connect to
+  adminSecretKey?: string; // Nostr private key for signing events (required)
+  domain?: string; // Domain name for LNURL metadata
+  baseUrl?: string; // Public origin, including scheme
+  debugUi?: boolean; // Serve /lnuts and its status endpoint
+  autoStart?: boolean; // Whether to auto-start services (default: true)
 }
 ```
 
@@ -217,21 +220,25 @@ await lnuts.start();
 ## Database Schema
 
 ### Claims Table
+
 - `alias`: The claimed username
-- `pubkey`: Nostr pubkey of the claimer
+- `pubkey`: Unique Nostr pubkey of the claimer; one active handle per pubkey
 - `p2pk_pubkey`: Optional P2PK pubkey for token locking
 - `relay`: Optional retained recipient metadata
 - `claimed_at`: Timestamp of claim
 
 ### Payments Table
+
 - `id`: Unique payment ID
 - `alias`: Associated username
 - `quote_id`: Cashu mint quote ID
+- `mint_quote_expiry`: Mint-provided Unix timestamp when the invoice expires
 - `amount`: Payment amount in sats
 - `invoice`: Lightning invoice
 - `comment`: Optional payment comment
 - `recipient_pubkey`: Snapshot of the owner entitled to retrieve the proofs
-- `status`: pending | minted | failed
+- `locking_pubkey`: Snapshot of the P2PK key used when minting the proofs
+- `status`: pending | minted | expired | failed
 - `created_at`: Payment creation timestamp
 - `updated_at`: Last update timestamp
 
@@ -240,49 +247,70 @@ await lnuts.start();
 ### Payment Polling
 
 The handler automatically polls the Cashu mint for paid invoices:
+
 - Default interval: 1 second
 - Automatically mints tokens when payment is confirmed
+- Polls each quote until the mint-provided expiry and performs a final check
+- Keeps temporary mint and network failures pending for retry
 - Stores tokens for authenticated retrieval
 
 ## API Endpoints
 
-### Submit Claim Event
+### Claim or Change Handle
 
 `POST /api/claims`
 
-Submit a Nostr kind 10020 event to claim an alias:
+Send the handle settings as JSON and authenticate the exact request with a
+kind `27235` NIP-98 event. The event must include the SHA-256 hash of the exact
+request body in its `payload` tag.
 
-```bash
-curl -X POST http://localhost:3000/api/claims \
-  -H "Content-Type: application/json" \
-  -d '{
-    "kind": 10020,
-    "tags": [
-      ["name", "alice"],
-      ["relay", "wss://relay.damus.io"],
-      ["mint", "https://mint.example.com"],
-      ["p2pk", "02abc..."]
-    ],
-    "content": "",
-    "pubkey": "user_pubkey",
-    "created_at": 1234567890,
-    "id": "event_id",
-    "sig": "signature"
-  }'
-```
-
-Response:
 ```json
 {
-  "status": "success",
-  "data": {
-    "alias": "alice",
-    "pubkey": "user_pubkey",
-    "relay": "wss://relay.damus.io",
-    "p2pk_pubkey": "02abc..."
-  }
+  "alias": "alice",
+  "mintUrl": "https://mint.example.com",
+  "p2pkPubkey": "02abc..."
 }
 ```
+
+A pubkey can have only one active handle. A newer authenticated request with a
+different alias changes it; submitting the same alias updates its mint and P2PK
+settings. The target alias must not belong to another pubkey.
+
+### Delete Handle
+
+`DELETE /api/claims/[alias]`
+
+Sign a NIP-98 event for the exact `DELETE` URL and send it in the
+`Authorization` header. Deleting a handle does not delete or transfer historical
+proofs:
+
+```javascript
+const url = "https://mydomain.com/api/claims/alice";
+const authEvent = finalizeEvent(
+  {
+    kind: 27235,
+    pubkey,
+    created_at: Math.floor(Date.now() / 1000),
+    tags: [
+      ["u", url],
+      ["method", "DELETE"],
+    ],
+    content: "",
+  },
+  secretKey,
+);
+
+await fetch(url, {
+  method: "DELETE",
+  headers: {
+    Authorization: `Nostr ${btoa(JSON.stringify(authEvent))}`,
+  },
+});
+```
+
+After deletion, the pubkey can claim another handle using a newer NIP-98
+request. Old authenticated requests cannot be replayed to restore a deleted
+handle.
 
 ### Get Alias Information
 
@@ -295,6 +323,7 @@ curl http://localhost:3000/api/claims/alice
 ```
 
 Response:
+
 ```json
 {
   "status": "success",
@@ -308,17 +337,19 @@ Response:
 }
 ```
 
-### Query Aliases by Public Key
+### Query Handle by Public Key
 
 `GET /api/aliases?pubkey=[pubkey]`
 
-Get all aliases owned by a specific public key:
+Get the active handle owned by a public key. The response remains an array for
+API compatibility but contains at most one entry:
 
 ```bash
 curl http://localhost:3000/api/aliases?pubkey=02abc123...
 ```
 
 Response:
+
 ```json
 {
   "status": "success",
@@ -349,34 +380,33 @@ seconds old, and contain the exact public URL—including the `since` query
 parameter—and HTTP method:
 
 ```javascript
-import { finalizeEvent } from 'nostr-tools';
+import { finalizeEvent } from "nostr-tools";
 
-const since = localStorage.getItem('lnuts-received-through') || '0';
+const since = localStorage.getItem("lnuts-received-through") || "0";
 const url = `https://mydomain.com/api/proofs?since=${since}`;
-const authEvent = finalizeEvent({
-  kind: 27235,
-  pubkey,
-  created_at: Math.floor(Date.now() / 1000),
-  tags: [
-    ['u', url],
-    ['method', 'GET']
-  ],
-  content: ''
-}, secretKey);
+const authEvent = finalizeEvent(
+  {
+    kind: 27235,
+    pubkey,
+    created_at: Math.floor(Date.now() / 1000),
+    tags: [
+      ["u", url],
+      ["method", "GET"],
+    ],
+    content: "",
+  },
+  secretKey,
+);
 
 const response = await fetch(url, {
   headers: {
-    Authorization:
-      `Nostr ${btoa(JSON.stringify(authEvent))}`
-  }
+    Authorization: `Nostr ${btoa(JSON.stringify(authEvent))}`,
+  },
 });
 const { data } = await response.json();
 
 // Save this only after importing every returned token successfully.
-localStorage.setItem(
-  'lnuts-received-through',
-  String(data.receivedThrough)
-);
+localStorage.setItem("lnuts-received-through", String(data.receivedThrough));
 ```
 
 `since` is a Unix timestamp in milliseconds meaning “I have received everything
@@ -393,132 +423,44 @@ so a payment at the exact boundary can appear again. Clients must deduplicate by
 
 The library provides utility functions to help clients interact with the lnuts API:
 
-### `constructClaimEvent`
-
-Creates an unsigned Nostr kind 10020 event for claiming an alias:
+The claim utilities construct the JSON body and its matching NIP-98 event:
 
 ```typescript
-import { constructClaimEvent } from '@candypoets/lnuts/utils';
+import {
+  constructClaimRequest,
+  constructClaimAuthorizationEvent,
+  postClaimRequest,
+} from "@candypoets/lnuts/utils";
+import { generateSecretKey, getPublicKey, finalizeEvent } from "nostr-tools";
 
-const claimEvent = constructClaimEvent(
-  'alice',                           // alias to claim
-  'pubkey_hex',                      // your Nostr public key
-  'https://mint.example.com',        // Cashu mint URL
-  ['wss://relay.damus.io'],          // optional: preferred relays
-  '02abc...'                         // optional: P2PK pubkey for locking
-);
-
-// Sign the event with your Nostr private key
-const signedEvent = finalizeEvent(claimEvent, privateKey);
-```
-
-Parameters:
-- `alias`: The alias to claim (1-30 chars, alphanumeric and underscores only)
-- `pubkey`: Nostr public key of the claimer
-- `mintUrl`: Required Cashu mint URL to use for invoices and ecash issuance
-- `relays`: (optional) Array of preferred relay URLs retained as claim metadata
-- `p2pkPubkey`: (optional) P2PK public key for locking tokens
-
-Returns an unsigned Nostr event ready for signing.
-
-### `postClaimEvent`
-
-Submits a signed claim event to the lnuts API:
-
-```typescript
-import { postClaimEvent } from '@candypoets/lnuts/utils';
-import { finalizeEvent } from 'nostr-tools';
-
-// Create and sign the claim event
-const unsignedEvent = constructClaimEvent('alice', pubkey, mintUrl);
-const signedEvent = finalizeEvent(unsignedEvent, privateKey);
-
-// Submit the claim
-try {
-  const result = await postClaimEvent(
-    signedEvent,
-    'mydomain.com'  // optional: defaults to LNUTS_DOMAIN env var
-  );
-  
-  if (result.status === 'success') {
-    console.log('Alias claimed successfully!');
-  } else {
-    console.error('Claim failed:', result.reason);
-  }
-} catch (error) {
-  console.error('Error posting claim:', error);
-}
-```
-
-Parameters:
-- `event`: The signed Nostr kind 10020 claim event
-- `domain`: (optional) The domain to claim the handle on
-
-Returns a promise resolving to:
-```typescript
-{
-  status: 'success' | 'error',
-  message?: string,  // Success message
-  reason?: string    // Error reason
-}
-```
-
-### Complete Example
-
-Here's a complete example of claiming an alias:
-
-```typescript
-import { constructClaimEvent, postClaimEvent } from '@candypoets/lnuts/utils';
-import { generateSecretKey, getPublicKey, finalizeEvent } from 'nostr-tools';
-
-// Generate or use existing Nostr keys
 const secretKey = generateSecretKey();
 const pubkey = getPublicKey(secretKey);
-
-// Create the claim event
-const claimEvent = constructClaimEvent(
-  'alice',
-  pubkey,
-  'https://mint.example.com',
-  ['wss://relay.damus.io', 'wss://nos.lol'],
-  '02abc123...'  // optional P2PK pubkey
+const url = "https://mydomain.com/api/claims";
+const request = constructClaimRequest(
+  "alice",
+  "https://mint.example.com",
+  "wss://relay.damus.io",
+  "02abc123...",
 );
+const unsignedAuth = await constructClaimAuthorizationEvent(
+  request,
+  pubkey,
+  url,
+);
+const signedAuth = finalizeEvent(unsignedAuth, secretKey);
+const result = await postClaimRequest(request, signedAuth, url);
 
-// Sign the event
-const signedEvent = finalizeEvent(claimEvent, secretKey);
-
-// Submit the claim
-const result = await postClaimEvent(signedEvent, 'mydomain.com');
-
-if (result.status === 'success') {
+if (result.status === "success") {
   console.log(`Successfully claimed alice@mydomain.com!`);
-  // The alias will now receive Lightning payments that get converted to Cashu tokens
 }
 ```
 
 ## Nostr authentication
 
-### Claim Event (Kind 10020)
-
-Users claim addresses by publishing this event:
-
-```json
-{
-  "kind": 10020,
-  "tags": [
-    ["name", "alice"],
-    ["relay", "wss://relay.damus.io"],
-    ["mint", "https://mint.example.com"],
-    ["p2pk", "02abc..."]  // Optional: P2PK pubkey for token locking
-  ],
-  "content": "",
-  "pubkey": "user_pubkey",
-  "created_at": 1234567890
-}
-```
-
-Proofs are never published to Nostr relays. Kind `27235` is used only as the
-short-lived HTTP authorization event for `GET /api/proofs`.
+Claims, handle deletion, and proof retrieval all use short-lived kind `27235`
+NIP-98 events. Claim requests additionally require a `payload` tag containing
+the SHA-256 hash of the exact JSON body. No custom event kinds are used, and
+proofs are never published to Nostr relays.
 
 ## Security Considerations
 
@@ -556,10 +498,11 @@ curl http://localhost:3000/.well-known/lnurlp/alice
 # Test callback
 curl "http://localhost:3000/.well-known/lnurlp/alice/callback?amount=1000000"
 
-# Submit a claim (requires valid Nostr event)
+# Submit a claim using a NIP-98 Authorization header
 curl -X POST http://localhost:3000/api/claims \
   -H "Content-Type: application/json" \
-  -d '{"kind":10020,"tags":[["mint","https://testnut.cashu.space"]],...}'
+  -H "Authorization: Nostr <base64-kind-27235-event>" \
+  -d '{"alias":"alice","mintUrl":"https://testnut.cashu.space"}'
 
 # Get alias information
 curl http://localhost:3000/api/claims/alice
