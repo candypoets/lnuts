@@ -29,19 +29,41 @@ export function createPaymentQueries(db: Database) {
         .all() as PaymentData[];
     },
 
+    getProofsByRecipient(
+      pubkey: string,
+      since: number,
+      through: number,
+    ): PaymentData[] {
+      return db
+        .prepare(
+          `SELECT * FROM payments
+           WHERE recipient_pubkey = ?
+             AND status = 'minted'
+             AND token_json IS NOT NULL
+             AND CAST(strftime('%s', updated_at) AS INTEGER) * 1000 >= ?
+             AND CAST(strftime('%s', updated_at) AS INTEGER) * 1000 <= ?
+           ORDER BY updated_at ASC, id ASC`,
+        )
+        .all(pubkey, since, through) as PaymentData[];
+    },
+
     create(payment: {
       id: string;
       alias: string;
       invoice: string;
       amount: number;
       mint_url: string;
+      recipient_pubkey: string;
       mint_quote_id: string;
       status: "pending" | "minted" | "delivered" | "failed";
       payment_hash?: string;
     }): void {
       const stmt = db.prepare(`
-        INSERT INTO payments (id, alias, invoice, amount, mint_url, mint_quote_id, status, payment_hash)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO payments (
+          id, alias, invoice, amount, mint_url, recipient_pubkey,
+          mint_quote_id, status, payment_hash
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       stmt.run(
         payment.id,
@@ -49,6 +71,7 @@ export function createPaymentQueries(db: Database) {
         payment.invoice,
         payment.amount,
         payment.mint_url,
+        payment.recipient_pubkey,
         payment.mint_quote_id,
         payment.status,
         payment.payment_hash || null,

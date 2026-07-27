@@ -5,11 +5,14 @@ config();
 
 interface LnutsEnvironment {
   LNUTS_DOMAIN?: string;
-  LNUTS_MINT_URL?: string;
+  LNUTS_BASE_URL?: string;
   LNUTS_ADMIN_NSEC?: string;
+  LNUTS_ADMIN_SECRET_KEY?: string;
   LNUTS_DEFAULT_RELAYS?: string;
   LNUTS_DATABASE_PATH?: string;
   LNUTS_PORT?: string;
+  LNUTS_DEBUG_UI?: string;
+  LNUTS_AUTO_START?: string;
   NODE_ENV?: string;
 }
 
@@ -24,11 +27,15 @@ export class Environment {
   private constructor() {
     this.env = {
       LNUTS_DOMAIN: process.env.LNUTS_DOMAIN,
-      LNUTS_MINT_URL: process.env.LNUTS_MINT_URL,
+      LNUTS_BASE_URL: process.env.LNUTS_BASE_URL,
       LNUTS_ADMIN_NSEC: process.env.LNUTS_ADMIN_NSEC,
+      LNUTS_ADMIN_SECRET_KEY: process.env.LNUTS_ADMIN_SECRET_KEY,
       LNUTS_DEFAULT_RELAYS: process.env.LNUTS_DEFAULT_RELAYS,
-      LNUTS_DATABASE_PATH: process.env.LNUTS_DATABASE_PATH || "./lnuts.db",
+      LNUTS_DATABASE_PATH:
+        process.env.LNUTS_DATABASE_PATH || "./data/lnuts.db",
       LNUTS_PORT: process.env.LNUTS_PORT || "3000",
+      LNUTS_DEBUG_UI: process.env.LNUTS_DEBUG_UI || "true",
+      LNUTS_AUTO_START: process.env.LNUTS_AUTO_START || "true",
       NODE_ENV: process.env.NODE_ENV || "development",
     };
   }
@@ -44,12 +51,14 @@ export class Environment {
     return this.env.LNUTS_DOMAIN;
   }
 
-  get mintUrl(): string | undefined {
-    return this.env.LNUTS_MINT_URL;
+  get adminNsec(): string | undefined {
+    return (
+      this.env.LNUTS_ADMIN_NSEC || this.env.LNUTS_ADMIN_SECRET_KEY
+    );
   }
 
-  get adminNsec(): string | undefined {
-    return this.env.LNUTS_ADMIN_NSEC;
+  get baseUrl(): string | undefined {
+    return this.env.LNUTS_BASE_URL;
   }
 
   get defaultRelays(): string[] {
@@ -67,6 +76,14 @@ export class Environment {
 
   get port(): string {
     return this.env.LNUTS_PORT || "3000";
+  }
+
+  get debugUi(): boolean {
+    return this.env.LNUTS_DEBUG_UI !== "false";
+  }
+
+  get autoStart(): boolean {
+    return this.env.LNUTS_AUTO_START !== "false";
   }
 
   get isDevelopment(): boolean {
@@ -97,7 +114,7 @@ export const env = Environment.getInstance();
 
 // Export individual getters for convenience
 export const getDomain = () => env.domain;
-export const getMintUrl = () => env.mintUrl;
+export const getBaseUrl = () => env.baseUrl;
 export const getAdminNsec = () => env.adminNsec;
 export const getDefaultRelays = () => env.defaultRelays;
 export const getDatabasePath = () => env.databasePath;

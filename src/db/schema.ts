@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
-import { join } from "path";
+import { dirname, extname, join } from "path";
+import { mkdirSync } from "fs";
 
 const migrations = [
   `
@@ -25,6 +26,7 @@ const migrations = [
     amount INTEGER NOT NULL,
     status TEXT DEFAULT 'pending',
     mint_url TEXT NOT NULL,
+    recipient_pubkey TEXT,
     payment_hash TEXT,
     mint_quote_id TEXT,
     token_json TEXT,
@@ -57,9 +59,13 @@ const migrations = [
   `,
 ];
 
-export function setupDatabase(dbPath: string = "./data"): Database.Database {
-  console.log("dbPath", dbPath);
-  const db = new Database(join(dbPath, "lnuts.db"));
+export function setupDatabase(
+  dbPath: string = "./data/lnuts.db",
+): Database.Database {
+  const databaseFile = extname(dbPath) ? dbPath : join(dbPath, "lnuts.db");
+  mkdirSync(dirname(databaseFile), { recursive: true });
+  console.log("database", databaseFile);
+  const db = new Database(databaseFile);
 
   // Enable foreign keys
   db.pragma("foreign_keys = ON");
@@ -69,6 +75,23 @@ export function setupDatabase(dbPath: string = "./data"): Database.Database {
     db.exec(migration);
   }
 
+  const paymentColumns = db
+    .prepare("PRAGMA table_info(payments)")
+    .all() as Array<{ name: string }>;
+  if (!paymentColumns.some((column) => column.name === "recipient_pubkey")) {
+    db.exec("ALTER TABLE payments ADD COLUMN recipient_pubkey TEXT");
+  }
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_payments_recipient_pubkey ON payments(recipient_pubkey)",
+  );
+  db.exec(`
+    UPDATE payments
+    SET recipient_pubkey = (
+      SELECT claims.pubkey FROM claims WHERE claims.alias = payments.alias
+    )
+    WHERE recipient_pubkey IS NULL
+  `);
+
   return db;
 }
 
@@ -76,6 +99,7 @@ export type Claim = {
   alias: string;
   pubkey: string;
   mint_url: string;
+  recipient_pubkey: string;
   relay_url?: string | null;
   p2pk_pubkey?: string | null;
   created_at: number;

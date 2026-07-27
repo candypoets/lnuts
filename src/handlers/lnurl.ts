@@ -1,15 +1,14 @@
 import type { Database } from "better-sqlite3";
-import type { Wallet } from "@cashu/cashu-ts";
 import { createHash } from "crypto";
-import { validateEvent, verifyEvent } from "nostr-tools";
 import { createClaimQueries } from "../db/queries/claims.js";
 import { createPaymentQueries } from "../db/queries/payments.js";
 import { validateAmount } from "../nostr/validation.js";
 import type { LnutsOptions, ApiResponse } from "../types/index.js";
+import type { WalletProvider } from "../services/wallet-provider.js";
 
 export interface LnurlHandlerDeps {
   db: Database;
-  wallet: Wallet;
+  walletProvider: WalletProvider;
   options: Required<LnutsOptions>;
   servicePubkey: string;
 }
@@ -39,14 +38,13 @@ export function createLnurlHandlers(deps: LnurlHandlerDeps) {
       return {
         status: "success",
         data: {
-          callback: `https://${deps.options.domain}/.well-known/lnurlp/${alias}/callback`,
+          callback: `${deps.options.baseUrl}/.well-known/lnurlp/${alias}/callback`,
           maxSendable: 1000000000, // 10 million sats max
           minSendable: 1000, // 1 sat min
           metadata: `[["text/plain", "Pay to ${alias}@${deps.options.domain}"], ["text/identifier", "${alias}@${deps.options.domain}"]]`,
           tag: "payRequest",
           commentAllowed: 100,
-          allowsNostr: true,
-          nostrPubkey: deps.servicePubkey,
+          allowsNostr: false,
         },
       };
     },
@@ -77,30 +75,23 @@ export function createLnurlHandlers(deps: LnurlHandlerDeps) {
         };
       }
 
-      let descriptionHash: string | undefined;
-
-      if (nostrParam) {
-        const validation = validateZapRequest(nostrParam, amount);
-        if (!validation.valid) {
-          return { status: "error", reason: validation.reason };
-        }
-        descriptionHash = validation.descriptionHash;
-      }
-
       try {
-        // Request mint quote from Cashu mint
-        const quote = await deps.wallet.createMintQuoteBolt11(
+        // Request a quote from the mint selected by this recipient.
+        const wallet = await deps.walletProvider.getWallet(claim.mint_url);
+        const quote = await wallet.createMintQuoteBolt11(
           Math.floor(amount / 1000), // Convert msats to sats
-          descriptionHash,
         );
 
         // Store payment session
         payments.create({
-          id: quote.quote,
+          id: createHash("sha256")
+            .update(`${claim.mint_url}:${quote.quote}`)
+            .digest("hex"),
           alias,
           invoice: quote.request,
           amount,
-          mint_url: deps.options.mintUrl,
+          mint_url: claim.mint_url,
+          recipient_pubkey: claim.pubkey,
           mint_quote_id: quote.quote,
           status: "pending",
         });
@@ -116,7 +107,7 @@ export function createLnurlHandlers(deps: LnurlHandlerDeps) {
             pr: quote.request,
             successAction: {
               tag: "message",
-              message: `Payment to ${alias}@${deps.options.domain} will be sent as Cashu tokens via Nostr`,
+              message: `Payment to ${alias}@${deps.options.domain} is available as Cashu ecash`,
             },
             routes: [],
           },
@@ -130,44 +121,4 @@ export function createLnurlHandlers(deps: LnurlHandlerDeps) {
       }
     },
   };
-}
-
-/**
- * Validate a Nostr zap request
- */
-function validateZapRequest(
-  nostrParam: string,
-  amount: number,
-): { valid: boolean; reason?: string; descriptionHash?: string } {
-  try {
-    const zapEvent = JSON.parse(nostrParam);
-
-    // Validate zap event
-    if (!validateEvent(zapEvent) || !verifyEvent(zapEvent)) {
-      return {
-        valid: false,
-        reason: "Invalid zap request event or signature",
-      };
-    }
-
-    if (zapEvent.kind !== 9734) {
-      return { valid: false, reason: "Invalid zap request kind" };
-    }
-
-    // Validate amount tag
-    const amountTag = zapEvent.tags.find((t: string[]) => t[0] === "amount");
-    if (!amountTag || Number(amountTag[1]) !== amount) {
-      return { valid: false, reason: "Amount mismatch in zap request" };
-    }
-
-    // Calculate description hash
-    const descriptionHash = createHash("sha256")
-      .update(nostrParam)
-      .digest("hex");
-
-    return { valid: true, descriptionHash };
-  } catch (error) {
-    console.error("Error processing zap request:", error);
-    return { valid: false, reason: "Invalid nostr parameter" };
-  }
 }

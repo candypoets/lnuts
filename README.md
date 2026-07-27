@@ -2,33 +2,36 @@
 
 **Turn any Node server into a full LNURL-pay server with just a few configuration variables!**
 
-A full Nostr-ready LNURL-pay server that bridges Lightning payments to Cashu tokens. Allows anyone to claim `npub@domain.com` addresses that will receive Cashu tokens via Lightning payments. The server sends both the Cashu proofs back to the Nostr address and the payment confirmation (kind 9735 events) making it fully zap-compatible.
+A Nostr-native LNURL-pay server that bridges Lightning payments to Cashu tokens.
+Anyone can claim an `npub@domain.com` address, select a mint, and retrieve the
+resulting ecash through a NIP-98-authenticated endpoint.
 
 ## Features
 
 - **LNURL-pay Endpoint**: Serve `/.well-known/lnurlp/[alias]` for Lightning payments
 - **Nostr Integration**: Claim addresses via Nostr kind 10020 events with optional P2PK locking
 - **Cashu Mint Bridge**: Automatically mint Cashu tokens when payments are received
-- **Token Delivery**: Deliver tokens back to users via Nostr kind 9321 events
-- **Zap Support**: Sends payment confirmations via kind 9735 events for full Nostr zap compatibility
-- **Automatic Polling**: Continuously polls for paid MintQuotes and delivers tokens
-- **Retry Mechanism**: Automatic retry of failed token deliveries
-- **Admin API**: Monitor and manage the system via REST endpoints
+- **Recipient-selected mints**: Each claimed address chooses its own Cashu mint
+- **Private proof retrieval**: Owners pull proofs through NIP-98 HTTP authentication
+- **Automatic Polling**: Continuously polls paid MintQuotes and stores the resulting tokens
+- **Built-in diagnostics**: Inspect configuration, claims, and LNURL-pay responses at `/lnuts`
 - **SQLite Storage**: Persistent storage for claims and payments
 
 ## Architecture
 
 ```
-User → Lightning Payment → LNURL-pay → Cashu Mint → Nostr Delivery → User
+User → Lightning Payment → LNURL-pay → Cashu Mint → Authenticated proof API → User
 ```
 
-1. Users claim `npub@domain.com` via Nostr kind 10020 events (supports P2PK pubkey for locking proofs)
-2. Payments come in via LNURL-pay endpoint
-3. Cashu mint generates tokens when payment is confirmed
-4. Tokens are delivered back to user via kind 9321 events
-5. Payment confirmations are broadcast via kind 9735 events for zap compatibility
+1. Users claim `npub@domain.com` via Nostr kind 10020 events and select a Cashu mint
+2. Payments come in via LNURL-pay endpoint using an invoice from that mint
+3. The selected Cashu mint generates tokens when payment is confirmed
+4. Tokens remain on the server until the recipient requests `GET /api/proofs`
+5. A valid NIP-98 event proves ownership before any proofs are returned
 
 ## Installation
+
+Requires Node.js 22.4 or newer (matching the installed `cashu-ts` runtime).
 
 ```bash
 npm install @candypoets/lnuts
@@ -39,15 +42,46 @@ npm install @candypoets/lnuts
 Set up environment variables:
 
 ```env
-# Required
+# Required in production
 LNUTS_DOMAIN=mydomain.com
-LNUTS_MINT_URL=https://mint.example.com
-LNUTS_ADMIN_SECRET_KEY=your_admin_secret_key_or_nsec
+LNUTS_ADMIN_NSEC=nsec1...
 
 # Optional
+LNUTS_BASE_URL=https://mydomain.com
 LNUTS_DATABASE_PATH=./data/lnuts.db
-LNUTS_NOSTR_RELAYS=wss://relay.damus.io,wss://relay.nostr.band,wss://nos.lol
+LNUTS_DEFAULT_RELAYS=wss://relay.damus.io,wss://relay.nostr.band,wss://nos.lol
+LNUTS_PORT=3000
+LNUTS_DEBUG_UI=true
+LNUTS_AUTO_START=true
 ```
+
+`LNUTS_ADMIN_SECRET_KEY` remains accepted as an alias for
+`LNUTS_ADMIN_NSEC`. Keep either value server-side and never expose or commit it.
+`LNUTS_BASE_URL` is especially useful locally, for example
+`http://localhost:3000`; otherwise it is derived from `LNUTS_DOMAIN`.
+There is no server-wide default mint: every claim must include a `mint` tag.
+
+## Standalone server and diagnostics UI
+
+No host framework is required:
+
+```bash
+cp .env.example .env
+npm run build
+npm start
+```
+
+Open `http://localhost:3000/lnuts`. The page can:
+
+- connect to a NIP-07 browser extension or accept an npub/hex public key;
+- list names already claimed by that key;
+- show each Lightning address, LNURL-pay URL, and encoded LNURL;
+- probe an alias and display the raw LNURL-pay response;
+- show the effective non-secret server configuration.
+
+For a local UI-only smoke test without contacting the mint, set
+`LNUTS_AUTO_START=false`. Turn it back on to exercise invoice creation,
+payment polling and minting.
 
 ## Usage with SvelteKit
 
@@ -86,15 +120,12 @@ LNURL-pay endpoints are automatically handled by the middleware at:
 - `GET /.well-known/lnurlp/[alias]` - Returns LNURL metadata
 - `GET /.well-known/lnurlp/[alias]/callback` - Generates Lightning invoice
 
-Admin endpoints are automatically available at:
-- `GET /api/admin/claims` - List all claimed addresses
-- `GET /api/admin/payments` - List all payment sessions  
-- `GET /api/admin/stats` - System statistics
-
 API endpoints for managing claims:
 - `POST /api/claims` - Submit a Nostr event to claim an alias
 - `GET /api/claims/[alias]` - Get information about a specific alias
 - `GET /api/aliases?pubkey=[pubkey]` - Query all aliases owned by a public key
+- `GET /api/lnuts/status` - Non-secret diagnostics data when the UI is enabled
+- `GET /lnuts` - Built-in diagnostics UI when enabled
 
 All routes are automatically handled by the middleware - no additional route files needed!
 
@@ -116,7 +147,6 @@ app.use(express.json());
 app.use(createExpressMiddleware({
   // Optional: override environment variables
   domain: 'mydomain.com',
-  mintUrl: 'https://mint.example.com',
   adminSecretKey: process.env.LNUTS_ADMIN_SECRET_KEY
 }));
 
@@ -138,11 +168,12 @@ All routes are automatically handled by the middleware - no additional configura
 
 ```typescript
 interface LnutsOptions {
-  dbPath?: string;           // Path to SQLite database file (default: from env or './lnuts.db')
-  mintUrl?: string;          // Cashu mint URL (required)
+  dbPath?: string;           // SQLite file or containing directory
   nostrRelays?: string[];    // Nostr relays to connect to
   adminSecretKey?: string;   // Nostr private key for signing events (required)
   domain?: string;           // Domain name for LNURL metadata
+  baseUrl?: string;          // Public origin, including scheme
+  debugUi?: boolean;         // Serve /lnuts and its status endpoint
   autoStart?: boolean;       // Whether to auto-start services (default: true)
 }
 ```
@@ -158,7 +189,6 @@ const lnuts = new LnutsHandler();
 // With custom options
 const lnuts = new LnutsHandler({
   domain: 'mydomain.com',
-  mintUrl: 'https://mint.example.com',
   adminSecretKey: 'nsec1...' // or hex private key,
   dbPath: './data/lnuts.db',
   autoStart: false  // Manual service start
@@ -171,8 +201,6 @@ await lnuts.start();
 ### Properties
 
 - `db`: Direct access to the SQLite database instance
-- `wallet`: Cashu wallet instance for mint operations
-- `mint`: Cashu mint client instance
 - `options`: Configuration options used by the handler
 - `servicePubkey`: Derived public key for Nostr events
 - `pool`: SimplePool instance for Nostr operations
@@ -180,10 +208,10 @@ await lnuts.start();
 
 ### Methods
 
-- `start()`: Manually start all services (polling, retry scheduler)
+- `start()`: Start payment polling
 - `stop()`: Stop all services
+- `getWallet(mintUrl)`: Get the cached Cashu wallet for a recipient-selected mint
 - `pollPayments()`: Manually trigger payment polling
-- `retryFailedDeliveries()`: Manually retry failed token deliveries
 - `clone(options)`: Create a new handler instance with modified options
 
 ## Database Schema
@@ -192,7 +220,7 @@ await lnuts.start();
 - `alias`: The claimed username
 - `pubkey`: Nostr pubkey of the claimer
 - `p2pk_pubkey`: Optional P2PK pubkey for token locking
-- `relay`: Preferred relay for delivery
+- `relay`: Optional retained recipient metadata
 - `claimed_at`: Timestamp of claim
 
 ### Payments Table
@@ -202,16 +230,10 @@ await lnuts.start();
 - `amount`: Payment amount in sats
 - `invoice`: Lightning invoice
 - `comment`: Optional payment comment
-- `status`: pending | paid | minted | delivered | failed
+- `recipient_pubkey`: Snapshot of the owner entitled to retrieve the proofs
+- `status`: pending | minted | failed
 - `created_at`: Payment creation timestamp
 - `updated_at`: Last update timestamp
-
-### Failed Deliveries Table
-- `id`: Unique delivery ID
-- `payment_id`: Reference to payment
-- `error`: Error message
-- `retry_count`: Number of retry attempts
-- `created_at`: Failure timestamp
 
 ## Automatic Services
 
@@ -220,14 +242,7 @@ await lnuts.start();
 The handler automatically polls the Cashu mint for paid invoices:
 - Default interval: 1 second
 - Automatically mints tokens when payment is confirmed
-- Delivers tokens via Nostr to the recipient
-
-### Retry Scheduler
-
-Failed token deliveries are automatically retried:
-- Default interval: 5 minutes
-- Exponential backoff for repeated failures
-- Maximum retry attempts before marking as permanently failed
+- Stores tokens for authenticated retrieval
 
 ## API Endpoints
 
@@ -324,6 +339,56 @@ Response:
 }
 ```
 
+### Retrieve proofs
+
+`GET /api/proofs?since=[timestamp]`
+
+The request must carry a valid [NIP-98](https://nips.nostr.com/98)
+`Authorization` header. The signed event must be kind `27235`, no more than 60
+seconds old, and contain the exact public URL—including the `since` query
+parameter—and HTTP method:
+
+```javascript
+import { finalizeEvent } from 'nostr-tools';
+
+const since = localStorage.getItem('lnuts-received-through') || '0';
+const url = `https://mydomain.com/api/proofs?since=${since}`;
+const authEvent = finalizeEvent({
+  kind: 27235,
+  pubkey,
+  created_at: Math.floor(Date.now() / 1000),
+  tags: [
+    ['u', url],
+    ['method', 'GET']
+  ],
+  content: ''
+}, secretKey);
+
+const response = await fetch(url, {
+  headers: {
+    Authorization:
+      `Nostr ${btoa(JSON.stringify(authEvent))}`
+  }
+});
+const { data } = await response.json();
+
+// Save this only after importing every returned token successfully.
+localStorage.setItem(
+  'lnuts-received-through',
+  String(data.receivedThrough)
+);
+```
+
+`since` is a Unix timestamp in milliseconds meaning “I have received everything
+through this time.” Omit it on the first request. The response contains
+`data.proofs` and `data.receivedThrough`; use `receivedThrough` as the next
+request's `since` value.
+
+Each proof entry contains `paymentId`, `alias`, `amount` in millisatoshis,
+`mintUrl`, `mintedAt`, and the Cashu `token`. Timestamp boundaries are inclusive,
+so a payment at the exact boundary can appear again. Clients must deduplicate by
+`paymentId`; this intentional overlap prevents payments from being missed.
+
 ## Client Utilities
 
 The library provides utility functions to help clients interact with the lnuts API:
@@ -350,8 +415,8 @@ const signedEvent = finalizeEvent(claimEvent, privateKey);
 Parameters:
 - `alias`: The alias to claim (1-30 chars, alphanumeric and underscores only)
 - `pubkey`: Nostr public key of the claimer
-- `mintUrl`: Cashu mint URL to associate with the claim
-- `relays`: (optional) Array of preferred relay URLs for token delivery
+- `mintUrl`: Required Cashu mint URL to use for invoices and ecash issuance
+- `relays`: (optional) Array of preferred relay URLs retained as claim metadata
 - `p2pkPubkey`: (optional) P2PK public key for locking tokens
 
 Returns an unsigned Nostr event ready for signing.
@@ -431,7 +496,7 @@ if (result.status === 'success') {
 }
 ```
 
-## Nostr Events
+## Nostr authentication
 
 ### Claim Event (Kind 10020)
 
@@ -452,23 +517,8 @@ Users claim addresses by publishing this event:
 }
 ```
 
-### Token Delivery (Kind 9321)
-
-Tokens are delivered via encrypted direct messages:
-
-```json
-{
-  "kind": 9321,
-  "tags": [
-    ["p", "recipient_pubkey"],
-    ["amount", "1000"],
-    ["mint", "https://mint.example.com"]
-  ],
-  "content": "encrypted_cashu_token",
-  "pubkey": "service_pubkey",
-  "created_at": 1234567890
-}
-```
+Proofs are never published to Nostr relays. Kind `27235` is used only as the
+short-lived HTTP authorization event for `GET /api/proofs`.
 
 ## Security Considerations
 
@@ -490,14 +540,11 @@ Tokens are delivered via encrypted direct messages:
 # Install dependencies
 npm install
 
-# Run with environment variables
-LNUTS_DOMAIN=localhost \
-LNUTS_MINT_URL=https://testnut.cashu.space \
-LNUTS_ADMIN_SECRET_KEY=nsec1... \
-node server.js
-
-# For SvelteKit development
-npm run dev
+# Run the self-contained server with environment variables
+LNUTS_DOMAIN=localhost:3000 \
+LNUTS_BASE_URL=http://localhost:3000 \
+LNUTS_ADMIN_NSEC=nsec1... \
+npm start
 ```
 
 ## Testing
@@ -512,7 +559,7 @@ curl "http://localhost:3000/.well-known/lnurlp/alice/callback?amount=1000000"
 # Submit a claim (requires valid Nostr event)
 curl -X POST http://localhost:3000/api/claims \
   -H "Content-Type: application/json" \
-  -d '{"kind":10020,"tags":[["name","alice"]],...}'
+  -d '{"kind":10020,"tags":[["mint","https://testnut.cashu.space"]],...}'
 
 # Get alias information
 curl http://localhost:3000/api/claims/alice
@@ -520,30 +567,28 @@ curl http://localhost:3000/api/claims/alice
 # Query aliases by public key
 curl http://localhost:3000/api/aliases?pubkey=02abc...
 
-# Test admin stats
-curl http://localhost:3000/api/admin/stats
+# Test the diagnostics status
+curl http://localhost:3000/api/lnuts/status
 ```
 
 ## Examples
 
-See the `examples/` directory for complete implementations:
-- SvelteKit routes
-- Express server
-- Admin dashboard
+The package can run standalone or as SvelteKit/Express middleware; no generated
+route files are required.
 
 ## Troubleshooting
 
 ### Services Not Starting
 
-- Check that `mintUrl` and `adminSecretKey` are properly configured
-- Verify the Cashu mint is accessible
+- Check that `adminSecretKey` is properly configured
+- Verify the mint selected in the recipient's claim is accessible
 - Check database file permissions
 
-### Tokens Not Delivering
+### Proofs Not Available
 
-- Verify Nostr relays are accessible
-- Check recipient's relay preferences
-- Review failed deliveries in the database
+- Verify the payment has reached the `minted` state
+- Verify the NIP-98 event URL exactly matches the public `/api/proofs` URL
+- Verify the event is signed by the pubkey that owned the alias when the invoice was created
 
 ### LNURL Not Working
 

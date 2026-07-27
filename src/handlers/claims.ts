@@ -4,6 +4,7 @@ import { validateEvent, verifyEvent } from "nostr-tools";
 import { createClaimQueries } from "../db/queries/claims.js";
 import { validateAlias } from "../nostr/validation.js";
 import type { LnutsOptions, ApiResponse, ClaimData } from "../types/index.js";
+import { normalizeMintUrl } from "../services/wallet-provider.js";
 
 export interface ClaimHandlerDeps {
   db: Database;
@@ -58,11 +59,21 @@ export function createClaimHandlers(deps: ClaimHandlerDeps) {
         const pTag = event.tags.find((tag) => tag[0] === "pubkey");
         const p2pkPubkey = pTag?.[1];
 
-        // Use default Mint URL if not specified
-        const mintUrl = mintUrlTag || deps.options.mintUrl;
+        if (!mintUrlTag) {
+          return {
+            status: "error",
+            reason: "A mint URL must be specified in the mint tag",
+          };
+        }
 
-        if (!mintUrl) {
-          return { status: "error", reason: "No mint URL specified" };
+        let mintUrl: string;
+        try {
+          mintUrl = normalizeMintUrl(mintUrlTag);
+        } catch (error) {
+          return {
+            status: "error",
+            reason: error instanceof Error ? error.message : "Invalid mint URL",
+          };
         }
 
         // Check if alias is already claimed by someone else

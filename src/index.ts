@@ -8,10 +8,6 @@ export type {
   PaymentData,
   FailedDeliveryData,
   ApiResponse,
-  NostrConfig,
-  TokenDeliveryResult,
-  TokenPayload,
-  RetryScheduler,
 } from "./types/index.js";
 
 // Database exports
@@ -29,12 +25,13 @@ export { createRouter } from "./handlers/router.js";
 
 // Service exports
 export { createPaymentPoller } from "./services/payment-poller.js";
-export { createRetryScheduler } from "./nostr/retry.js";
 
 // Nostr exports
-export { deliverTokens } from "./nostr/delivery.js";
-export { createNutzapEvent, createZapReceipt } from "./nostr/events.js";
 export { getRecipientWalletInfo } from "./nostr/wallet-info.js";
+export {
+  authenticateNip98Request,
+  Nip98AuthError,
+} from "./nostr/nip98.js";
 export {
   validateP2pkPubkey,
   validateAlias,

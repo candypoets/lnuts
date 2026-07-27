@@ -1,23 +1,20 @@
 import type { Database } from "better-sqlite3";
-import type { Wallet } from "@cashu/cashu-ts";
 import { MintQuoteState } from "@cashu/cashu-ts";
-import { deliverTokens } from "../nostr/delivery.js";
 import { createPaymentQueries } from "../db/queries/payments.js";
 import { createClaimQueries } from "../db/queries/claims.js";
-import type { NostrDeliveryDeps, PaymentData } from "../types/index.js";
-import { getRecipientWalletInfo } from "../nostr/wallet-info.js";
+import type { PaymentData } from "../types/index.js";
 import { validateP2pkPubkey } from "../nostr/validation.js";
+import type { WalletProvider } from "./wallet-provider.js";
 
 export interface PaymentPollerOptions {
   db: Database;
-  wallet: Wallet;
-  deliveryDeps: NostrDeliveryDeps;
+  walletProvider: WalletProvider;
   intervalMs?: number;
 }
 
 export function createPaymentPoller(options: PaymentPollerOptions) {
   let interval: NodeJS.Timeout | null = null;
-  const { db, wallet, deliveryDeps, intervalMs = 1000 } = options;
+  const { db, walletProvider, intervalMs = 1000 } = options;
   const payments = createPaymentQueries(db);
   const claims = createClaimQueries(db);
 
@@ -39,6 +36,8 @@ export function createPaymentPoller(options: PaymentPollerOptions) {
   }
 
   async function processPayment(payment: PaymentData) {
+    const wallet = await walletProvider.getWallet(payment.mint_url);
+
     // Check quote status with cashu-ts
     const quote = await wallet.checkMintQuoteBolt11(payment.mint_quote_id!);
 
@@ -69,7 +68,7 @@ export function createPaymentPoller(options: PaymentPollerOptions) {
 
     const proofs = await wallet.mintProofsBolt11(
       Math.floor(payment.amount / 1000),
-      payment.id,
+      payment.mint_quote_id!,
       {},
       p2pkOptions,
     );
@@ -89,23 +88,7 @@ export function createPaymentPoller(options: PaymentPollerOptions) {
 
     console.log(`Tokens minted for payment ${payment.id}`);
 
-    // Deliver tokens if we have a claim
-    if (claim) {
-      const result = await deliverTokens(
-        payments.getById(payment.id) as PaymentData,
-        claim,
-        {
-          ...deliveryDeps,
-          p2pkPubkey: claim.p2pk_pubkey,
-        },
-      );
-
-      if (!result.success) {
-        console.error(
-          `Failed to deliver tokens for payment ${payment.id}: ${result.error}`,
-        );
-      }
-    }
+    console.log(`Proofs ready for authenticated claim: ${payment.id}`);
   }
 
   function shouldPoll(

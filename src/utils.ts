@@ -28,7 +28,7 @@ export interface Alias {
 export function constructClaimEvent(
   alias: string,
   pubkey: string,
-  mintUrl?: string,
+  mintUrl: string,
   relays?: string[],
   p2pkPubkey?: string,
 ): UnsignedEvent {
@@ -43,7 +43,6 @@ export function constructClaimEvent(
   // const handler = new LnutsHandler();
 
   // Determine domain and mint URL from configuration or parameters
-  const finalMintUrl = mintUrl;
   const finalRelays = relays;
 
   // Create a Nostr kind 10020 event structure (extended claim with P2PK support)
@@ -52,7 +51,7 @@ export function constructClaimEvent(
     pubkey,
     created_at: Math.floor(Date.now() / 1000),
     tags: [
-      ["mint", finalMintUrl],
+      ["mint", mintUrl],
       ...(finalRelays ? finalRelays.map((r) => ["r", r]) : []),
       ...(p2pkPubkey ? [["pubkey", p2pkPubkey]] : []), // Add p tag for P2PK pubkey if specified
     ],

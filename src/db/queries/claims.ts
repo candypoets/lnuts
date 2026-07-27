@@ -8,7 +8,11 @@ export function createClaimQueries(db: Database) {
     },
 
     getByPubkey(pubkey: string): ClaimData[] {
-      return db.prepare("SELECT * FROM claims WHERE pubkey = ?").all(pubkey) as ClaimData[];
+      return db
+        .prepare(
+          "SELECT * FROM claims WHERE pubkey = ? ORDER BY claimed_at DESC, alias ASC",
+        )
+        .all(pubkey) as ClaimData[];
     },
 
     exists(alias: string): boolean {

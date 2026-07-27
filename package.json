@@ -1,14 +1,17 @@
 {
   "name": "@candypoets/lnuts",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "description": "LNURL-pay to Cashu mint bridge with Nostr integration",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "scripts": {
-    "build": "tsc -p tsconfig.build.json --noEmitOnError false",
+    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json --noEmitOnError false",
+    "test": "npm run build && node --test tests/*.test.mjs",
     "build:vite": "vite build",
-    "dev": "vite dev",
+    "dev": "npm run build && npm start",
+    "start": "node dist/standalone.js",
     "preview": "vite preview",
     "prepublishOnly": "npm run build",
     "examples": "echo 'See examples/ directory for route implementations'"
@@ -21,7 +24,14 @@
     "./utils": {
       "types": "./dist/utils.d.ts",
       "import": "./dist/utils.js"
+    },
+    "./server": {
+      "types": "./dist/middleware.d.ts",
+      "import": "./dist/middleware.js"
     }
+  },
+  "bin": {
+    "lnuts": "./dist/standalone.js"
   },
   "files": [
     "dist",
@@ -61,13 +71,14 @@
   },
   "dependencies": {
     "@cashu/cashu-ts": "^3.1.1",
+    "@scure/base": "^1.1.1",
     "better-sqlite3": "^9.0.0",
     "dotenv": "^16.0.0",
     "nostr-tools": "^2.0.0",
-    "ws": "^8.18.3",
+    "ws": "^8.21.1",
     "zod": "^3.22.0"
   },
   "engines": {
-    "node": ">=16.0.0"
+    "node": ">=22.4.0"
   }
 }

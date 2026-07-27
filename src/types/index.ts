@@ -1,15 +1,12 @@
 import type { Event } from "nostr-tools";
-import type { Proof } from "@cashu/cashu-ts";
-import type { Database } from "better-sqlite3";
-import type { SimplePool } from "nostr-tools";
-import type { Wallet } from "@cashu/cashu-ts";
 
 export interface LnutsOptions {
   dbPath?: string;
-  mintUrl?: string;
   nostrRelays?: string[];
   adminSecretKey?: string;
   domain?: string;
+  baseUrl?: string;
+  debugUi?: boolean;
   autoStart?: boolean;
 }
 
@@ -30,6 +27,7 @@ export interface PaymentData {
   amount: number;
   status: 'pending' | 'minted' | 'delivered' | 'failed';
   mint_url: string;
+  recipient_pubkey: string;
   payment_hash?: string;
   mint_quote_id?: string;
   token_json?: string;
@@ -54,39 +52,4 @@ export interface ApiResponse<T = any> {
   data?: T;
   message?: string;
   reason?: string;
-}
-
-export interface NostrConfig {
-  adminSecretKey: Uint8Array;
-  adminPubkey: string;
-  defaultRelays: string[];
-  domain: string;
-}
-
-export interface TokenPayload {
-  token: {
-    mint: string;
-    proofs: Proof[];
-  }[];
-}
-
-export interface TokenDeliveryResult {
-  success: boolean;
-  eventId?: string;
-  error?: string;
-}
-
-export interface NostrDeliveryDeps {
-  wallet: Wallet;
-  pool: SimplePool;
-  db: Database;
-  config: NostrConfig;
-  unit?: string;
-  p2pkPubkey?: string;
-}
-
-export interface RetryScheduler {
-  start(): void;
-  stop(): void;
-  retryNow(): Promise<void>;
 }
