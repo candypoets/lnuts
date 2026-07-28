@@ -44,7 +44,6 @@ Set up environment variables:
 ```env
 # Required in production
 LNUTS_DOMAIN=mydomain.com
-LNUTS_ADMIN_NSEC=nsec1...
 
 # Optional
 LNUTS_BASE_URL=https://mydomain.com
@@ -55,10 +54,11 @@ LNUTS_DEBUG_UI=true
 LNUTS_AUTO_START=true
 ```
 
-`LNUTS_ADMIN_SECRET_KEY` remains accepted as an alias for
-`LNUTS_ADMIN_NSEC`. Keep either value server-side and never expose or commit it.
 `LNUTS_BASE_URL` is especially useful locally, for example
 `http://localhost:3000`; otherwise it is derived from `LNUTS_DOMAIN`.
+It must be the exact public HTTP(S) origin seen by clients, including the
+scheme and port when applicable. For example, use `http://befree:5173`, not
+`befree:5173`.
 There is no server-wide default mint: every claim must include a `mint` tag.
 
 ## Standalone server and diagnostics UI
@@ -149,7 +149,6 @@ app.use(
   createExpressMiddleware({
     // Optional: override environment variables
     domain: "mydomain.com",
-    adminSecretKey: process.env.LNUTS_ADMIN_SECRET_KEY,
   }),
 );
 
@@ -173,7 +172,6 @@ All routes are automatically handled by the middleware - no additional configura
 interface LnutsOptions {
   dbPath?: string; // SQLite file or containing directory
   nostrRelays?: string[]; // Nostr relays to connect to
-  adminSecretKey?: string; // Nostr private key for signing events (required)
   domain?: string; // Domain name for LNURL metadata
   baseUrl?: string; // Public origin, including scheme
   debugUi?: boolean; // Serve /lnuts and its status endpoint
@@ -192,7 +190,6 @@ const lnuts = new LnutsHandler();
 // With custom options
 const lnuts = new LnutsHandler({
   domain: 'mydomain.com',
-  adminSecretKey: 'nsec1...' // or hex private key,
   dbPath: './data/lnuts.db',
   autoStart: false  // Manual service start
 });
@@ -205,7 +202,6 @@ await lnuts.start();
 
 - `db`: Direct access to the SQLite database instance
 - `options`: Configuration options used by the handler
-- `servicePubkey`: Derived public key for Nostr events
 - `pool`: SimplePool instance for Nostr operations
 - `handle`: SvelteKit-compatible handle function
 
@@ -464,12 +460,6 @@ proofs are never published to Nostr relays.
 
 ## Security Considerations
 
-### Admin Secret Key
-
-- Store securely, never commit to version control
-- Use environment variables or secure key management
-- Supports both `nsec` (bech32) and hex format
-
 ### Database Security
 
 - Default location is configurable via `dbPath`
@@ -485,7 +475,6 @@ npm install
 # Run the self-contained server with environment variables
 LNUTS_DOMAIN=localhost:3000 \
 LNUTS_BASE_URL=http://localhost:3000 \
-LNUTS_ADMIN_NSEC=nsec1... \
 npm start
 ```
 
@@ -523,7 +512,6 @@ route files are required.
 
 ### Services Not Starting
 
-- Check that `adminSecretKey` is properly configured
 - Verify the mint selected in the recipient's claim is accessible
 - Check database file permissions
 

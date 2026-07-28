@@ -46,7 +46,15 @@ export async function authenticateNip98Request(
 
   const urlTag = event.tags.find((tag) => tag[0] === "u");
   if (!urlTag || urlTag[1] !== expectedUrl) {
-    throw new Nip98AuthError("NIP-98 URL does not match the request URL");
+    const signedUrl = urlTag?.[1] || "(missing u tag)";
+    console.warn("[lnuts] NIP-98 URL mismatch", {
+      expectedUrl,
+      signedUrl,
+      requestUrl: request.url,
+    });
+    throw new Nip98AuthError(
+      `NIP-98 URL mismatch: lnuts expected "${expectedUrl}", but the event signed "${signedUrl}"`,
+    );
   }
 
   const methodTag = event.tags.find((tag) => tag[0] === "method");

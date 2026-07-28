@@ -3,7 +3,6 @@ import type { Event } from "nostr-tools";
 export interface LnutsOptions {
   dbPath?: string;
   nostrRelays?: string[];
-  adminSecretKey?: string;
   domain?: string;
   baseUrl?: string;
   debugUi?: boolean;

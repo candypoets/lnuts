@@ -17,6 +17,7 @@ import {
   createPaymentQueries,
   createPaymentPoller,
   createRouter,
+  LnutsHandler,
   setupDatabase,
 } from "../dist/index.js";
 import {
@@ -83,6 +84,38 @@ function createNip98Request(
   });
 }
 
+test("handler does not require a service signing key", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "lnuts-handler-test-"));
+  const handler = new LnutsHandler({
+    dbPath: join(directory, "lnuts.db"),
+    domain: "example.com",
+    baseUrl: "https://example.com",
+    autoStart: false,
+  });
+
+  t.after(() => {
+    handler.db.close();
+    rmSync(directory, { recursive: true });
+  });
+
+  assert.equal(handler.options.domain, "example.com");
+  assert.equal("servicePubkey" in handler, false);
+});
+
+test("handler rejects a base URL without an HTTP scheme", () => {
+  assert.throws(
+    () =>
+      new LnutsHandler({
+        baseUrl: "befree:5173",
+        autoStart: false,
+      }),
+    {
+      message:
+        'Invalid LNUTS_BASE_URL "befree:5173": expected an absolute http(s) URL including its scheme, for example "http://befree:5173"',
+    },
+  );
+});
+
 test("each recipient's mint is used for its quote and payment", async (t) => {
   const db = createTestDatabase(t);
   const claims = createClaimQueries(db);
@@ -123,7 +156,6 @@ test("each recipient's mint is used for its quote and payment", async (t) => {
       domain: "example.com",
       baseUrl: "https://example.com",
     },
-    servicePubkey: "c".repeat(64),
   });
 
   assert.equal((await handlers.handleCallback("alice", 1_000)).status, "success");
@@ -173,7 +205,6 @@ test("POST /api/claims requires NIP-98 auth bound to the JSON payload", async (t
       debugUi: false,
       nostrRelays: [],
     },
-    servicePubkey: "c".repeat(64),
   });
   const body = {
     alias: "alice",
@@ -203,6 +234,19 @@ test("POST /api/claims requires NIP-98 auth bound to the JSON payload", async (t
   });
 
   assert.equal(tamperedResponse.status, 401);
+
+  const invalidJsonResponse = await router({
+    event: {
+      url: new URL(url),
+      request: createNip98Request(url, "POST", secretKey, '{"alias":'),
+    },
+    resolve: async () => new Response(null, { status: 404 }),
+  });
+  assert.equal(invalidJsonResponse.status, 400);
+  assert.match(
+    (await invalidJsonResponse.json()).reason,
+    /^Invalid JSON request body: .*received 9 bytes; content-type application\/json/,
+  );
 });
 
 test("claim utilities create a payload-bound NIP-98 event", async () => {
@@ -484,7 +528,6 @@ test("GET /api/proofs returns proofs only to the NIP-98 signer", async (t) => {
       debugUi: false,
       nostrRelays: [],
     },
-    servicePubkey: "c".repeat(64),
   });
 
   async function requestProofs(
@@ -547,6 +590,10 @@ test("GET /api/proofs returns proofs only to the NIP-98 signer", async (t) => {
     "https://example.com/api/not-proofs",
   );
   assert.equal(badUrlResponse.status, 401);
+  assert.equal(
+    (await badUrlResponse.json()).reason,
+    'NIP-98 URL mismatch: lnuts expected "https://example.com/api/proofs", but the event signed "https://example.com/api/not-proofs"',
+  );
 });
 
 test("DELETE /api/claims/:alias removes the handle but preserves proofs", async (t) => {
@@ -590,7 +637,6 @@ test("DELETE /api/claims/:alias removes the handle but preserves proofs", async 
       debugUi: false,
       nostrRelays: [],
     },
-    servicePubkey: "c".repeat(64),
   });
   const request = createNip98Request(deleteUrl, "DELETE", secretKey);
   const response = await router({

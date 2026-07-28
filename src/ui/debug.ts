@@ -141,7 +141,6 @@ export function createDebugPage(): string {
           <div><dt>Lightning domain</dt><dd id="domain">—</dd></div>
           <div><dt>Public base URL</dt><dd id="base-url">—</dd></div>
           <div><dt>Cashu mint</dt><dd>Selected by each recipient</dd></div>
-          <div><dt>Service npub</dt><dd id="service-npub">—</dd></div>
           <div><dt>Nostr relays</dt><dd id="relays">—</dd></div>
           <div><dt>Claims / payments</dt><dd id="counts">—</dd></div>
         </dl>
@@ -272,7 +271,6 @@ export function createDebugPage(): string {
         state.config = body.data;
         el('domain').textContent = body.data.domain;
         el('base-url').textContent = body.data.baseUrl;
-        el('service-npub').textContent = body.data.serviceNpub;
         el('relays').textContent = body.data.nostrRelays.join(', ') || 'none';
         el('counts').textContent = body.data.counts.claims + ' / ' + body.data.counts.payments;
         el('status-dot').className = 'dot good';

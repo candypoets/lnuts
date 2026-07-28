@@ -10,7 +10,6 @@ export interface LnurlHandlerDeps {
   db: Database;
   walletProvider: WalletProvider;
   options: Required<LnutsOptions>;
-  servicePubkey: string;
 }
 
 export function createLnurlHandlers(deps: LnurlHandlerDeps) {

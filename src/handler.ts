@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import type { Wallet } from "@cashu/cashu-ts";
-import { SimplePool, getPublicKey, nip19 } from "nostr-tools";
+import { SimplePool } from "nostr-tools";
 import { join } from "path";
 import { WebSocket } from "ws";
 
@@ -26,16 +26,12 @@ export class LnutsHandler {
   private _db: Database.Database;
   private _walletProvider: WalletProvider;
   private _options: Required<LnutsOptions>;
-  private _servicePubkey: string = "";
   private _pool: SimplePool;
   private _paymentPoller: ReturnType<typeof createPaymentPoller>;
   private _router: Handle;
 
   constructor(options: LnutsOptions = {}) {
     this._options = this.validateAndMergeOptions(options);
-    this._servicePubkey = this.deriveServicePubkey(
-      this._options.adminSecretKey,
-    );
 
     // Initialize core services
     this._db = setupDatabase(join(this._options.dbPath));
@@ -56,7 +52,6 @@ export class LnutsHandler {
       db: this._db,
       walletProvider: this._walletProvider,
       options: this._options,
-      servicePubkey: this._servicePubkey,
     });
 
     // Auto-start services if enabled
@@ -109,7 +104,6 @@ export class LnutsHandler {
           "wss://relay.nostr.band",
           "wss://nos.lol",
         ],
-      adminSecretKey: options.adminSecretKey || env.adminNsec,
       domain: options.domain || env.domain || "localhost",
       baseUrl:
         options.baseUrl ||
@@ -119,14 +113,43 @@ export class LnutsHandler {
       autoStart: options.autoStart ?? env.autoStart,
     };
 
-    // Validate required options
-    if (!merged.adminSecretKey) {
+    merged.baseUrl = this.validateBaseUrl(merged.baseUrl);
+    return merged;
+  }
+
+  private validateBaseUrl(baseUrl: string): string {
+    if (!/^https?:\/\//i.test(baseUrl)) {
       throw new Error(
-        "adminSecretKey is required. Provide it via options or LNUTS_ADMIN_SECRET_KEY environment variable.",
+        `Invalid LNUTS_BASE_URL "${baseUrl}": expected an absolute ` +
+          `http(s) URL including its scheme, for example "http://${baseUrl}"`,
       );
     }
 
-    return merged;
+    let parsed: URL;
+    try {
+      parsed = new URL(baseUrl);
+    } catch {
+      throw new Error(
+        `Invalid LNUTS_BASE_URL "${baseUrl}": expected an absolute ` +
+          `http(s) URL including its scheme, for example "http://${baseUrl}"`,
+      );
+    }
+
+    if (
+      !["http:", "https:"].includes(parsed.protocol) ||
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      throw new Error(
+        `Invalid LNUTS_BASE_URL "${baseUrl}": expected an http(s) origin ` +
+          `without credentials, a path, query parameters, or a fragment`,
+      );
+    }
+
+    return parsed.origin;
   }
 
   private defaultBaseUrl(domain: string): string {
@@ -135,31 +158,6 @@ export class LnutsHandler {
         ? "http"
         : "https";
     return `${protocol}://${domain}`;
-  }
-
-  /**
-   * Derive service public key from admin secret key
-   */
-  private deriveServicePubkey(adminSecretKey: string): string {
-    let secretHex = adminSecretKey;
-
-    if (secretHex.startsWith("nsec")) {
-      try {
-        const { data } = nip19.decode(secretHex);
-        secretHex = Buffer.from(data as Uint8Array).toString("hex");
-      } catch (e) {
-        console.error("Failed to decode admin nsec:", e);
-        throw new Error("Invalid admin secret key format");
-      }
-    }
-
-    try {
-      const secretBytes = Buffer.from(secretHex, "hex");
-      return getPublicKey(secretBytes);
-    } catch (e) {
-      console.error("Failed to derive service pubkey:", e);
-      throw new Error("Failed to derive public key from admin secret");
-    }
   }
 
   // Getters for accessing internal services
@@ -173,10 +171,6 @@ export class LnutsHandler {
 
   get options(): Readonly<Required<LnutsOptions>> {
     return this._options;
-  }
-
-  get servicePubkey(): string {
-    return this._servicePubkey;
   }
 
   get pool(): SimplePool {

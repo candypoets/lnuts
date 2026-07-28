@@ -1,7 +1,7 @@
 import type { Handle } from "@sveltejs/kit";
 import type { Database } from "better-sqlite3";
 import { bech32 } from "@scure/base";
-import { nip19 } from "nostr-tools";
+import { nip19, type Event } from "nostr-tools";
 import {
   createClaimHandlers,
   type ClaimRequestData,
@@ -20,7 +20,6 @@ export interface RouterDeps {
   db: Database;
   walletProvider: WalletProvider;
   options: Required<LnutsOptions>;
-  servicePubkey: string;
 }
 
 export function createRouter(deps: RouterDeps): Handle {
@@ -34,7 +33,6 @@ export function createRouter(deps: RouterDeps): Handle {
     db: deps.db,
     walletProvider: deps.walletProvider,
     options: deps.options,
-    servicePubkey: deps.servicePubkey,
   });
 
   return async ({ event, resolve }) => {
@@ -79,8 +77,6 @@ export function createRouter(deps: RouterDeps): Handle {
           domain: deps.options.domain,
           baseUrl: deps.options.baseUrl,
           nostrRelays: deps.options.nostrRelays,
-          servicePubkey: deps.servicePubkey,
-          serviceNpub: nip19.npubEncode(deps.servicePubkey),
           counts,
         },
       });
@@ -145,34 +141,58 @@ export function createRouter(deps: RouterDeps): Handle {
 
     // Create, update, or rename the NIP-98 signer's handle.
     if (pathname === "/api/claims" && event.request.method === "POST") {
+      const publicRequestUrl = new URL(
+        `${event.url.pathname}${event.url.search}`,
+        deps.options.baseUrl,
+      ).toString();
+      let authEvent: Event;
       try {
-        const publicRequestUrl = new URL(
-          `${event.url.pathname}${event.url.search}`,
-          deps.options.baseUrl,
-        ).toString();
-        const authEvent = await authenticateNip98Request(
+        authEvent = await authenticateNip98Request(
           event.request,
           publicRequestUrl,
         );
-        const requestData =
-          (await event.request.json()) as ClaimRequestData;
-        const result = await claimHandlers.handleClaimRequest(
-          authEvent.pubkey,
-          requestData,
-          authEvent.created_at,
-        );
-
-        return jsonResponse(result, result.status === "error" ? 400 : 200);
       } catch (error) {
         if (error instanceof Nip98AuthError) {
           return nip98UnauthorizedResponse(error);
         }
+        throw error;
+      }
 
+      const rawBody = await event.request.text();
+      let requestData: ClaimRequestData;
+      try {
+        requestData = JSON.parse(rawBody) as ClaimRequestData;
+      } catch (error) {
+        const parseError =
+          error instanceof Error ? error.message : "Unknown JSON parse error";
+        const contentType =
+          event.request.headers.get("content-type") || "(missing)";
+        console.warn("[lnuts] Invalid claim request body", {
+          publicRequestUrl,
+          contentType,
+          contentLength: event.request.headers.get("content-length"),
+          bodyLength: Buffer.byteLength(rawBody, "utf8"),
+          parseError,
+        });
         return jsonResponse(
-          { status: "error", reason: "Invalid request body" },
+          {
+            status: "error",
+            reason:
+              `Invalid JSON request body: ${parseError} ` +
+              `(received ${Buffer.byteLength(rawBody, "utf8")} bytes; ` +
+              `content-type ${contentType})`,
+          },
           400,
         );
       }
+
+      const result = await claimHandlers.handleClaimRequest(
+        authEvent.pubkey,
+        requestData,
+        authEvent.created_at,
+      );
+
+      return jsonResponse(result, result.status === "error" ? 400 : 200);
     }
 
     // Delete the signer's active handle. Historical payments retain their
