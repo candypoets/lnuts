@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import type { Wallet } from "@cashu/cashu-ts";
-import { SimplePool } from "nostr-tools";
+import { SimplePool, type Event } from "nostr-tools";
 import { join } from "path";
 import { WebSocket } from "ws";
 
@@ -8,12 +8,13 @@ import { setupDatabase } from "./db/schema.js";
 import { env } from "./env.js";
 import { createRouter } from "./handlers/router.js";
 import { createPaymentPoller } from "./services/payment-poller.js";
-import type { LnutsOptions } from "./types/index.js";
+import type { LnutsOptions, ResolvedLnutsOptions } from "./types/index.js";
 import type { Handle } from "@sveltejs/kit";
 import {
   createWalletProvider,
   type WalletProvider,
 } from "./services/wallet-provider.js";
+import { createZapSigner, type ZapSigner } from "./nostr/zaps.js";
 
 // Set up WebSocket for Node.js environment
 // @ts-ignore
@@ -25,13 +26,19 @@ if (!global.WebSocket) {
 export class LnutsHandler {
   private _db: Database.Database;
   private _walletProvider: WalletProvider;
-  private _options: Required<LnutsOptions>;
+  private _options: ResolvedLnutsOptions;
+  private _zapSecretKey?: string;
+  private _zapSigner?: ZapSigner;
   private _pool: SimplePool;
   private _paymentPoller: ReturnType<typeof createPaymentPoller>;
   private _router: Handle;
 
   constructor(options: LnutsOptions = {}) {
     this._options = this.validateAndMergeOptions(options);
+    this._zapSecretKey = options.zapSecretKey || env.zapNsec;
+    this._zapSigner = this._zapSecretKey
+      ? createZapSigner(this._zapSecretKey)
+      : undefined;
 
     // Initialize core services
     this._db = setupDatabase(join(this._options.dbPath));
@@ -45,6 +52,10 @@ export class LnutsHandler {
       db: this._db,
       walletProvider: this._walletProvider,
       intervalMs: 1000,
+      zapSigner: this._zapSigner,
+      publishZapReceipt: async (relays: string[], event: Event) => {
+        await Promise.all(this._pool.publish(relays, event));
+      },
     });
 
     // Initialize router
@@ -52,6 +63,7 @@ export class LnutsHandler {
       db: this._db,
       walletProvider: this._walletProvider,
       options: this._options,
+      zapPubkey: this._zapSigner?.publicKey,
     });
 
     // Auto-start services if enabled
@@ -93,9 +105,7 @@ export class LnutsHandler {
   /**
    * Validate and merge options with defaults
    */
-  private validateAndMergeOptions(
-    options: LnutsOptions,
-  ): Required<LnutsOptions> {
+  private validateAndMergeOptions(options: LnutsOptions): ResolvedLnutsOptions {
     const merged = {
       dbPath: options.dbPath || env.databasePath,
       nostrRelays: options.nostrRelays ||
@@ -169,7 +179,7 @@ export class LnutsHandler {
     return this._walletProvider.getWallet(mintUrl);
   }
 
-  get options(): Readonly<Required<LnutsOptions>> {
+  get options(): Readonly<ResolvedLnutsOptions> {
     return this._options;
   }
 
@@ -177,11 +187,19 @@ export class LnutsHandler {
     return this._pool;
   }
 
+  get zapPubkey(): string | undefined {
+    return this._zapSigner?.publicKey;
+  }
+
   /**
    * Clone handler with different options
    */
   clone(options?: Partial<LnutsOptions>): LnutsHandler {
-    return new LnutsHandler({ ...this._options, ...options });
+    return new LnutsHandler({
+      ...this._options,
+      zapSecretKey: this._zapSecretKey,
+      ...options,
+    });
   }
 
   /**
@@ -190,7 +208,6 @@ export class LnutsHandler {
   async pollPayments(): Promise<void> {
     await this._paymentPoller.pollOnce();
   }
-
 }
 
 // Maintain backward compatibility
@@ -203,7 +220,7 @@ declare global {
     interface Locals {
       lnuts?: {
         db: Database.Database;
-        options: Required<LnutsOptions>;
+        options: ResolvedLnutsOptions;
       };
     }
   }

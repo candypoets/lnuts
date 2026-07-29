@@ -1,12 +1,16 @@
 import type { Database } from "better-sqlite3";
 import { createClaimQueries } from "../db/queries/claims.js";
 import { validateAlias, validateP2pkPubkey } from "../nostr/validation.js";
-import type { LnutsOptions, ApiResponse, ClaimData } from "../types/index.js";
+import type {
+  ResolvedLnutsOptions,
+  ApiResponse,
+  ClaimData,
+} from "../types/index.js";
 import { normalizeMintUrl } from "../services/wallet-provider.js";
 
 export interface ClaimHandlerDeps {
   db: Database;
-  options: Required<LnutsOptions>;
+  options: Pick<ResolvedLnutsOptions, "domain">;
 }
 
 export interface ClaimRequestData {

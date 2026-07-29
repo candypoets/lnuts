@@ -5,10 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
+import { bech32 } from "@scure/base";
 import {
   finalizeEvent,
   generateSecretKey,
   getPublicKey,
+  verifyEvent,
 } from "nostr-tools";
 import {
   createClaimHandlers,
@@ -17,6 +19,7 @@ import {
   createPaymentQueries,
   createPaymentPoller,
   createRouter,
+  createZapSigner,
   LnutsHandler,
   setupDatabase,
 } from "../dist/index.js";
@@ -75,13 +78,56 @@ function createNip98Request(
     method,
     body: serializedBody,
     headers: {
-      Authorization:
-        `Nostr ${Buffer.from(JSON.stringify(authEvent)).toString("base64")}`,
+      Authorization: `Nostr ${Buffer.from(JSON.stringify(authEvent)).toString("base64")}`,
       ...(serializedBody === undefined
         ? {}
         : { "Content-Type": "application/json" }),
     },
   });
+}
+
+function createZapRequest(
+  senderSecretKey,
+  recipientPubkey,
+  amount,
+  relays = ["wss://relay.example"],
+  extraTags = [],
+) {
+  return finalizeEvent(
+    {
+      kind: 9734,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [
+        ["p", recipientPubkey],
+        ["amount", String(amount)],
+        ["relays", ...relays],
+        ...extraTags,
+      ],
+      content: "Zap!",
+    },
+    senderSecretKey,
+  );
+}
+
+function createTestInvoice(amountMillisats, description) {
+  assert.equal(amountMillisats % 100, 0);
+  let timestamp = Math.floor(Date.now() / 1_000);
+  const data = Array(7);
+  for (let index = data.length - 1; index >= 0; index -= 1) {
+    data[index] = timestamp & 31;
+    timestamp = Math.floor(timestamp / 32);
+  }
+  const descriptionWords = bech32.toWords(
+    new TextEncoder().encode(description),
+  );
+  data.push(
+    13,
+    descriptionWords.length >> 5,
+    descriptionWords.length & 31,
+    ...descriptionWords,
+    ...Array(104).fill(0),
+  );
+  return bech32.encode(`lnbc${amountMillisats / 100}n`, data, 10_000);
 }
 
 test("handler does not require a service signing key", (t) => {
@@ -158,7 +204,10 @@ test("each recipient's mint is used for its quote and payment", async (t) => {
     },
   });
 
-  assert.equal((await handlers.handleCallback("alice", 1_000)).status, "success");
+  assert.equal(
+    (await handlers.handleCallback("alice", 1_000)).status,
+    "success",
+  );
   assert.equal((await handlers.handleCallback("bob", 2_000)).status, "success");
   assert.deepEqual(requestedMints, [
     "https://mint-a.example",
@@ -166,12 +215,210 @@ test("each recipient's mint is used for its quote and payment", async (t) => {
   ]);
 
   const payments = createPaymentQueries(db);
-  assert.equal(payments.getByAlias("alice")[0].mint_url, "https://mint-a.example");
-  assert.equal(payments.getByAlias("bob")[0].mint_url, "https://mint-b.example");
+  assert.equal(
+    payments.getByAlias("alice")[0].mint_url,
+    "https://mint-a.example",
+  );
+  assert.equal(
+    payments.getByAlias("bob")[0].mint_url,
+    "https://mint-b.example",
+  );
   assert.equal(
     payments.getByAlias("alice")[0].mint_quote_expiry,
     2_000_000_001,
   );
+});
+
+test("LNURL discovery advertises NIP-57 only when a zap signer is configured", async (t) => {
+  const db = createTestDatabase(t);
+  const recipientPubkey = getPublicKey(generateSecretKey());
+  const zapPubkey = getPublicKey(generateSecretKey());
+  createClaimQueries(db).create({
+    alias: "alice",
+    pubkey: recipientPubkey,
+    mint_url: "https://mint.example",
+    created_at: 1,
+  });
+
+  const dependencies = {
+    db,
+    walletProvider: { async getWallet() {} },
+    options: {
+      domain: "example.com",
+      baseUrl: "https://example.com",
+    },
+  };
+  const ordinaryResult =
+    await createLnurlHandlers(dependencies).handlePayRequest("alice");
+  assert.equal(ordinaryResult.data.allowsNostr, false);
+  assert.equal("nostrPubkey" in ordinaryResult.data, false);
+
+  const zapResult = await createLnurlHandlers({
+    ...dependencies,
+    zapPubkey,
+  }).handlePayRequest("alice");
+  assert.equal(zapResult.data.allowsNostr, true);
+  assert.equal(zapResult.data.nostrPubkey, zapPubkey);
+});
+
+test("a valid NIP-57 request becomes the mint invoice description", async (t) => {
+  const db = createTestDatabase(t);
+  const recipientPubkey = getPublicKey(generateSecretKey());
+  const senderSecretKey = generateSecretKey();
+  const zapPubkey = getPublicKey(generateSecretKey());
+  const descriptions = [];
+  createClaimQueries(db).create({
+    alias: "alice",
+    pubkey: recipientPubkey,
+    mint_url: "https://mint.example",
+    created_at: 1,
+  });
+
+  const handlers = createLnurlHandlers({
+    db,
+    walletProvider: {
+      async getWallet() {
+        return {
+          async createMintQuoteBolt11(amount, description) {
+            assert.equal(amount, 21);
+            descriptions.push(description);
+            return {
+              quote: "zap-quote",
+              request: createTestInvoice(amount * 1_000, description),
+              expiry: null,
+            };
+          },
+        };
+      },
+    },
+    options: {
+      domain: "example.com",
+      baseUrl: "https://example.com",
+    },
+    zapPubkey,
+  });
+  const zapRequest = createZapRequest(
+    senderSecretKey,
+    recipientPubkey,
+    21_000,
+    ["wss://relay.one", "wss://relay.two"],
+  );
+  const rawZapRequest = JSON.stringify(zapRequest);
+
+  const result = await handlers.handleCallback(
+    "alice",
+    21_000,
+    undefined,
+    rawZapRequest,
+  );
+
+  assert.equal(result.status, "success");
+  assert.deepEqual(descriptions, [rawZapRequest]);
+  const payment = createPaymentQueries(db).getById(
+    createHash("sha256").update("https://mint.example:zap-quote").digest("hex"),
+  );
+  assert.equal(payment.zap_request_json, rawZapRequest);
+  assert.deepEqual(JSON.parse(payment.zap_relays_json), [
+    "wss://relay.one",
+    "wss://relay.two",
+  ]);
+  assert.equal(payment.zap_signer_pubkey, zapPubkey);
+  const now = Math.floor(Date.now() / 1_000);
+  assert.ok(payment.mint_quote_expiry > now);
+  assert.ok(payment.mint_quote_expiry <= now + 3_600);
+});
+
+test("a zap invoice that does not commit to the request is rejected", async (t) => {
+  const db = createTestDatabase(t);
+  const recipientPubkey = getPublicKey(generateSecretKey());
+  const zapPubkey = getPublicKey(generateSecretKey());
+  createClaimQueries(db).create({
+    alias: "alice",
+    pubkey: recipientPubkey,
+    mint_url: "https://mint.example",
+    created_at: 1,
+  });
+
+  const handlers = createLnurlHandlers({
+    db,
+    walletProvider: {
+      async getWallet() {
+        return {
+          async createMintQuoteBolt11() {
+            return {
+              quote: "bad-zap-quote",
+              request: createTestInvoice(1_000, "not the zap request"),
+              expiry: 2_000_000_000,
+            };
+          },
+        };
+      },
+    },
+    options: {
+      domain: "example.com",
+      baseUrl: "https://example.com",
+    },
+    zapPubkey,
+  });
+  const zapRequest = createZapRequest(
+    generateSecretKey(),
+    recipientPubkey,
+    1_000,
+  );
+
+  const result = await handlers.handleCallback(
+    "alice",
+    1_000,
+    undefined,
+    JSON.stringify(zapRequest),
+  );
+
+  assert.equal(result.status, "error");
+  assert.match(result.reason, /does not commit/);
+  assert.equal(createPaymentQueries(db).getPending().length, 0);
+});
+
+test("invalid NIP-57 requests are rejected before creating an invoice", async (t) => {
+  const db = createTestDatabase(t);
+  const recipientPubkey = getPublicKey(generateSecretKey());
+  const senderSecretKey = generateSecretKey();
+  const zapPubkey = getPublicKey(generateSecretKey());
+  let quoteRequests = 0;
+  createClaimQueries(db).create({
+    alias: "alice",
+    pubkey: recipientPubkey,
+    mint_url: "https://mint.example",
+    created_at: 1,
+  });
+  const handlers = createLnurlHandlers({
+    db,
+    walletProvider: {
+      async getWallet() {
+        quoteRequests += 1;
+      },
+    },
+    options: {
+      domain: "example.com",
+      baseUrl: "https://example.com",
+    },
+    zapPubkey,
+  });
+  const wrongRecipientRequest = createZapRequest(
+    senderSecretKey,
+    getPublicKey(generateSecretKey()),
+    1_000,
+  );
+
+  const result = await handlers.handleCallback(
+    "alice",
+    1_000,
+    undefined,
+    JSON.stringify(wrongRecipientRequest),
+  );
+
+  assert.equal(result.status, "error");
+  assert.match(result.reason, /p tag for this recipient/);
+  assert.equal(quoteRequests, 0);
 });
 
 test("a claim without a mint URL is rejected", async (t) => {
@@ -253,10 +500,7 @@ test("claim utilities create a payload-bound NIP-98 event", async () => {
   const secretKey = generateSecretKey();
   const pubkey = getPublicKey(secretKey);
   const url = "https://example.com/api/claims";
-  const request = constructClaimRequest(
-    "alice",
-    "https://mint.example",
-  );
+  const request = constructClaimRequest("alice", "https://mint.example");
   const event = await constructClaimAuthorizationEvent(request, pubkey, url);
   const payloadHash = createHash("sha256")
     .update(JSON.stringify(request))
@@ -387,6 +631,108 @@ test("polling mints proofs with the mint stored on the payment", async (t) => {
     },
   ]);
   assert.equal(payments.getById("original-quote").status, "minted");
+});
+
+test("paid zaps publish a durable kind 9735 receipt and retry unchanged", async (t) => {
+  const db = createTestDatabase(t);
+  const payments = createPaymentQueries(db);
+  const recipientPubkey = getPublicKey(generateSecretKey());
+  const senderSecretKey = generateSecretKey();
+  const zapSigner = createZapSigner(
+    Buffer.from(generateSecretKey()).toString("hex"),
+  );
+  const zapRequest = createZapRequest(
+    senderSecretKey,
+    recipientPubkey,
+    1_000,
+    ["wss://relay.one", "wss://relay.two"],
+    [
+      ["e", "e".repeat(64)],
+      ["k", "1"],
+    ],
+  );
+  const zapRequestJson = JSON.stringify(zapRequest);
+  let mintCalls = 0;
+  let publishCalls = 0;
+  const publishedEvents = [];
+
+  payments.create({
+    id: "zap-quote",
+    alias: "alice",
+    invoice: "lnbc-zap",
+    amount: 1_000,
+    mint_url: "https://mint.example",
+    recipient_pubkey: recipientPubkey,
+    mint_quote_id: "zap-quote",
+    status: "pending",
+    zap_request_json: zapRequestJson,
+    zap_relays_json: JSON.stringify(["wss://relay.one", "wss://relay.two"]),
+    zap_signer_pubkey: zapSigner.publicKey,
+  });
+
+  const poller = createPaymentPoller({
+    db,
+    zapSigner,
+    walletProvider: {
+      async getWallet() {
+        return {
+          async checkMintQuoteBolt11() {
+            return { state: "PAID" };
+          },
+          async mintProofsBolt11() {
+            mintCalls += 1;
+            return [];
+          },
+        };
+      },
+    },
+    async publishZapReceipt(relays, event) {
+      publishCalls += 1;
+      publishedEvents.push({ relays, event });
+      if (publishCalls === 1) {
+        throw new Error("relay temporarily unavailable");
+      }
+    },
+  });
+
+  await poller.pollOnce();
+
+  const firstAttempt = payments.getById("zap-quote");
+  assert.equal(firstAttempt.status, "minted");
+  assert.equal(firstAttempt.zap_receipt_published_at, null);
+  assert.ok(firstAttempt.zap_receipt_json);
+  const storedReceipt = JSON.parse(firstAttempt.zap_receipt_json);
+  assert.equal(storedReceipt.kind, 9735);
+  assert.equal(storedReceipt.pubkey, zapSigner.publicKey);
+  assert.equal(verifyEvent(storedReceipt), true);
+  assert.deepEqual(
+    storedReceipt.tags.find((tag) => tag[0] === "p"),
+    ["p", recipientPubkey],
+  );
+  assert.deepEqual(
+    storedReceipt.tags.find((tag) => tag[0] === "P"),
+    ["P", getPublicKey(senderSecretKey)],
+  );
+  assert.deepEqual(
+    storedReceipt.tags.find((tag) => tag[0] === "bolt11"),
+    ["bolt11", "lnbc-zap"],
+  );
+  assert.deepEqual(
+    storedReceipt.tags.find((tag) => tag[0] === "description"),
+    ["description", zapRequestJson],
+  );
+
+  await poller.pollOnce();
+
+  const secondAttempt = payments.getById("zap-quote");
+  assert.equal(mintCalls, 1);
+  assert.equal(publishCalls, 2);
+  assert.deepEqual(publishedEvents[0].relays, [
+    "wss://relay.one",
+    "wss://relay.two",
+  ]);
+  assert.equal(publishedEvents[0].event.id, publishedEvents[1].event.id);
+  assert.ok(secondAttempt.zap_receipt_published_at);
 });
 
 test("an unpaid quote is polled through its mint expiry and then expires", async (t) => {
@@ -550,8 +896,7 @@ test("GET /api/proofs returns proofs only to the NIP-98 signer", async (t) => {
     );
     const request = new Request(requestUrl, {
       headers: {
-        Authorization:
-          `Nostr ${Buffer.from(JSON.stringify(authEvent)).toString("base64")}`,
+        Authorization: `Nostr ${Buffer.from(JSON.stringify(authEvent)).toString("base64")}`,
       },
     });
 
@@ -569,8 +914,7 @@ test("GET /api/proofs returns proofs only to the NIP-98 signer", async (t) => {
   assert.deepEqual(ownerBody.data.proofs[0].token, token);
   assert.equal(typeof ownerBody.data.receivedThrough, "number");
 
-  const incrementalUrl =
-    `${publicUrl}?since=${ownerBody.data.receivedThrough}`;
+  const incrementalUrl = `${publicUrl}?since=${ownerBody.data.receivedThrough}`;
   const incrementalResponse = await requestProofs(
     ownerSecretKey,
     incrementalUrl,

@@ -2,24 +2,19 @@ import type { Handle } from "@sveltejs/kit";
 import type { Database } from "better-sqlite3";
 import { bech32 } from "@scure/base";
 import { nip19, type Event } from "nostr-tools";
-import {
-  createClaimHandlers,
-  type ClaimRequestData,
-} from "./claims.js";
+import { createClaimHandlers, type ClaimRequestData } from "./claims.js";
 import { createLnurlHandlers } from "./lnurl.js";
-import type { LnutsOptions } from "../types/index.js";
+import type { ResolvedLnutsOptions } from "../types/index.js";
 import { createDebugPage } from "../ui/debug.js";
 import type { WalletProvider } from "../services/wallet-provider.js";
 import { createPaymentQueries } from "../db/queries/payments.js";
-import {
-  authenticateNip98Request,
-  Nip98AuthError,
-} from "../nostr/nip98.js";
+import { authenticateNip98Request, Nip98AuthError } from "../nostr/nip98.js";
 
 export interface RouterDeps {
   db: Database;
   walletProvider: WalletProvider;
-  options: Required<LnutsOptions>;
+  options: ResolvedLnutsOptions;
+  zapPubkey?: string;
 }
 
 export function createRouter(deps: RouterDeps): Handle {
@@ -33,6 +28,7 @@ export function createRouter(deps: RouterDeps): Handle {
     db: deps.db,
     walletProvider: deps.walletProvider,
     options: deps.options,
+    zapPubkey: deps.zapPubkey,
   });
 
   return async ({ event, resolve }) => {
@@ -77,6 +73,7 @@ export function createRouter(deps: RouterDeps): Handle {
           domain: deps.options.domain,
           baseUrl: deps.options.baseUrl,
           nostrRelays: deps.options.nostrRelays,
+          zapPubkey: deps.zapPubkey || null,
           counts,
         },
       });
@@ -247,7 +244,8 @@ export function createRouter(deps: RouterDeps): Handle {
           return jsonResponse(
             {
               status: "error",
-              reason: "since must be a non-negative Unix timestamp in milliseconds",
+              reason:
+                "since must be a non-negative Unix timestamp in milliseconds",
             },
             400,
           );
@@ -272,8 +270,7 @@ export function createRouter(deps: RouterDeps): Handle {
               amount: payment.amount,
               mintUrl: payment.mint_url,
               token: JSON.parse(payment.token_json as string),
-              mintedAt:
-                Date.parse(`${payment.updated_at.replace(" ", "T")}Z`),
+              mintedAt: Date.parse(`${payment.updated_at.replace(" ", "T")}Z`),
             })),
             receivedThrough,
           },
@@ -310,8 +307,7 @@ export function createRouter(deps: RouterDeps): Handle {
 
       try {
         const normalizedPubkey = normalizePublicKey(pubkey);
-        const result =
-          await claimHandlers.queryAliasByPubkey(normalizedPubkey);
+        const result = await claimHandlers.queryAliasByPubkey(normalizedPubkey);
         const status = result.status === "error" ? 400 : 200;
 
         if (result.status === "success" && result.data) {
@@ -324,8 +320,7 @@ export function createRouter(deps: RouterDeps): Handle {
                   encodeURIComponent(claim.alias);
                 return {
                   ...claim,
-                  lightningAddress:
-                    `${claim.alias}@${deps.options.domain}`,
+                  lightningAddress: `${claim.alias}@${deps.options.domain}`,
                   lnurlpUrl,
                   lnurl: encodeLnurl(lnurlpUrl),
                 };

@@ -1,6 +1,6 @@
 // Main handler export
 export { LnutsHandler } from "./handler.js";
-export type { LnutsOptions } from "./types/index.js";
+export type { LnutsOptions, ResolvedLnutsOptions } from "./types/index.js";
 
 // Type exports
 export type {
@@ -29,15 +29,24 @@ export { createPaymentPoller } from "./services/payment-poller.js";
 
 // Nostr exports
 export { getRecipientWalletInfo } from "./nostr/wallet-info.js";
-export {
-  authenticateNip98Request,
-  Nip98AuthError,
-} from "./nostr/nip98.js";
+export { authenticateNip98Request, Nip98AuthError } from "./nostr/nip98.js";
 export {
   validateP2pkPubkey,
   validateAlias,
   validateAmount,
 } from "./nostr/validation.js";
+export {
+  createZapReceipt,
+  createZapSigner,
+  validateZapInvoice,
+  validateZapRequest,
+  ZapRequestError,
+} from "./nostr/zaps.js";
+export type {
+  ValidatedZapInvoice,
+  ValidatedZapRequest,
+  ZapSigner,
+} from "./nostr/zaps.js";
 
 // Middleware exports
 export {

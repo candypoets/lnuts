@@ -36,6 +36,11 @@ const migrations = [
     payment_hash TEXT,
     mint_quote_id TEXT,
     mint_quote_expiry INTEGER,
+    zap_request_json TEXT,
+    zap_relays_json TEXT,
+    zap_signer_pubkey TEXT,
+    zap_receipt_json TEXT,
+    zap_receipt_published_at TIMESTAMP,
     token_json TEXT,
     failure_reason TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -79,6 +84,25 @@ export function setupDatabase(
   }
   if (!paymentColumns.some((column) => column.name === "mint_quote_expiry")) {
     db.exec("ALTER TABLE payments ADD COLUMN mint_quote_expiry INTEGER");
+  }
+  if (!paymentColumns.some((column) => column.name === "zap_request_json")) {
+    db.exec("ALTER TABLE payments ADD COLUMN zap_request_json TEXT");
+  }
+  if (!paymentColumns.some((column) => column.name === "zap_relays_json")) {
+    db.exec("ALTER TABLE payments ADD COLUMN zap_relays_json TEXT");
+  }
+  if (!paymentColumns.some((column) => column.name === "zap_signer_pubkey")) {
+    db.exec("ALTER TABLE payments ADD COLUMN zap_signer_pubkey TEXT");
+  }
+  if (!paymentColumns.some((column) => column.name === "zap_receipt_json")) {
+    db.exec("ALTER TABLE payments ADD COLUMN zap_receipt_json TEXT");
+  }
+  if (
+    !paymentColumns.some((column) => column.name === "zap_receipt_published_at")
+  ) {
+    db.exec(
+      "ALTER TABLE payments ADD COLUMN zap_receipt_published_at TIMESTAMP",
+    );
   }
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_payments_recipient_pubkey ON payments(recipient_pubkey)",
@@ -156,6 +180,11 @@ function removePaymentsClaimForeignKey(db: Database.Database): void {
           payment_hash TEXT,
           mint_quote_id TEXT,
           mint_quote_expiry INTEGER,
+          zap_request_json TEXT,
+          zap_relays_json TEXT,
+          zap_signer_pubkey TEXT,
+          zap_receipt_json TEXT,
+          zap_receipt_published_at TIMESTAMP,
           token_json TEXT,
           failure_reason TEXT,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -165,12 +194,16 @@ function removePaymentsClaimForeignKey(db: Database.Database): void {
         INSERT INTO payments (
           id, alias, invoice, amount, status, mint_url, recipient_pubkey,
           locking_pubkey, payment_hash, mint_quote_id, mint_quote_expiry,
-          token_json, failure_reason, created_at, updated_at
+          zap_request_json, zap_relays_json, zap_signer_pubkey,
+          zap_receipt_json, zap_receipt_published_at, token_json,
+          failure_reason, created_at, updated_at
         )
         SELECT
           id, alias, invoice, amount, status, mint_url, recipient_pubkey,
           locking_pubkey, payment_hash, mint_quote_id, mint_quote_expiry,
-          token_json, failure_reason, created_at, updated_at
+          zap_request_json, zap_relays_json, zap_signer_pubkey,
+          zap_receipt_json, zap_receipt_published_at, token_json,
+          failure_reason, created_at, updated_at
         FROM payments_with_claim_fk;
 
         DROP TABLE payments_with_claim_fk;
@@ -208,6 +241,11 @@ export type Payment = {
   payment_hash: string | null;
   mint_quote_id: string | null;
   mint_quote_expiry: number | null;
+  zap_request_json: string | null;
+  zap_relays_json: string | null;
+  zap_signer_pubkey: string | null;
+  zap_receipt_json: string | null;
+  zap_receipt_published_at: string | null;
   token_json: string | null;
   failure_reason: string | null;
   created_at: string;

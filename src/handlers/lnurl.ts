@@ -3,13 +3,19 @@ import { createHash } from "crypto";
 import { createClaimQueries } from "../db/queries/claims.js";
 import { createPaymentQueries } from "../db/queries/payments.js";
 import { validateAmount } from "../nostr/validation.js";
-import type { LnutsOptions, ApiResponse } from "../types/index.js";
+import {
+  validateZapInvoice,
+  validateZapRequest,
+  ZapRequestError,
+} from "../nostr/zaps.js";
+import type { ResolvedLnutsOptions, ApiResponse } from "../types/index.js";
 import type { WalletProvider } from "../services/wallet-provider.js";
 
 export interface LnurlHandlerDeps {
   db: Database;
   walletProvider: WalletProvider;
-  options: Required<LnutsOptions>;
+  options: Pick<ResolvedLnutsOptions, "domain" | "baseUrl">;
+  zapPubkey?: string;
 }
 
 export function createLnurlHandlers(deps: LnurlHandlerDeps) {
@@ -43,7 +49,8 @@ export function createLnurlHandlers(deps: LnurlHandlerDeps) {
           metadata: `[["text/plain", "Pay to ${alias}@${deps.options.domain}"], ["text/identifier", "${alias}@${deps.options.domain}"]]`,
           tag: "payRequest",
           commentAllowed: 100,
-          allowsNostr: false,
+          allowsNostr: Boolean(deps.zapPubkey),
+          ...(deps.zapPubkey ? { nostrPubkey: deps.zapPubkey } : {}),
         },
       };
     },
@@ -74,12 +81,58 @@ export function createLnurlHandlers(deps: LnurlHandlerDeps) {
         };
       }
 
+      let zapRequest: ReturnType<typeof validateZapRequest> | undefined;
+      if (nostrParam) {
+        if (!deps.zapPubkey) {
+          return {
+            status: "error",
+            reason: "NIP-57 zaps are not enabled on this server",
+          };
+        }
+        try {
+          zapRequest = validateZapRequest(
+            nostrParam,
+            amount,
+            claim.pubkey,
+            deps.zapPubkey,
+          );
+        } catch (error) {
+          if (error instanceof ZapRequestError) {
+            return { status: "error", reason: error.message };
+          }
+          throw error;
+        }
+      }
+
       try {
         // Request a quote from the mint selected by this recipient.
         const wallet = await deps.walletProvider.getWallet(claim.mint_url);
         const quote = await wallet.createMintQuoteBolt11(
           Math.floor(amount / 1000), // Convert msats to sats
+          zapRequest?.raw,
         );
+
+        let quoteExpiry = quote.expiry;
+        if (zapRequest) {
+          const currentTime = Math.floor(Date.now() / 1000);
+          const invoice = validateZapInvoice(
+            quote.request,
+            zapRequest.raw,
+            amount,
+          );
+          if (invoice.expiresAt <= currentTime) {
+            throw new ZapRequestError(
+              "Mint returned an expired Bolt11 invoice",
+            );
+          }
+          quoteExpiry =
+            Number.isSafeInteger(quote.expiry) && quote.expiry > 0
+              ? Math.min(quote.expiry, invoice.expiresAt)
+              : invoice.expiresAt;
+          if (quoteExpiry <= currentTime) {
+            throw new ZapRequestError("Mint returned an expired Cashu quote");
+          }
+        }
 
         // Store payment session
         payments.create({
@@ -93,7 +146,12 @@ export function createLnurlHandlers(deps: LnurlHandlerDeps) {
           recipient_pubkey: claim.pubkey,
           locking_pubkey: claim.p2pk_pubkey || claim.pubkey,
           mint_quote_id: quote.quote,
-          mint_quote_expiry: quote.expiry,
+          mint_quote_expiry: quoteExpiry,
+          zap_request_json: zapRequest?.raw,
+          zap_relays_json: zapRequest
+            ? JSON.stringify(zapRequest.relays)
+            : undefined,
+          zap_signer_pubkey: zapRequest ? deps.zapPubkey : undefined,
           status: "pending",
         });
 
@@ -115,6 +173,9 @@ export function createLnurlHandlers(deps: LnurlHandlerDeps) {
         };
       } catch (error) {
         console.error("Failed to generate invoice:", error);
+        if (error instanceof ZapRequestError) {
+          return { status: "error", reason: error.message };
+        }
         return {
           status: "error",
           reason: "Failed to generate invoice",

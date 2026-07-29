@@ -29,6 +29,18 @@ export function createPaymentQueries(db: Database) {
         .all() as PaymentData[];
     },
 
+    getPendingZapReceipts(): PaymentData[] {
+      return db
+        .prepare(
+          `SELECT * FROM payments
+           WHERE status = 'minted'
+             AND zap_request_json IS NOT NULL
+             AND zap_receipt_published_at IS NULL
+           ORDER BY updated_at ASC, id ASC`,
+        )
+        .all() as PaymentData[];
+    },
+
     getProofsByRecipient(
       pubkey: string,
       since: number,
@@ -59,13 +71,17 @@ export function createPaymentQueries(db: Database) {
       mint_quote_expiry?: number;
       status: "pending" | "minted" | "expired" | "failed";
       payment_hash?: string;
+      zap_request_json?: string;
+      zap_relays_json?: string;
+      zap_signer_pubkey?: string;
     }): void {
       const stmt = db.prepare(`
         INSERT INTO payments (
           id, alias, invoice, amount, mint_url, recipient_pubkey,
-          locking_pubkey, mint_quote_id, mint_quote_expiry, status, payment_hash
+          locking_pubkey, mint_quote_id, mint_quote_expiry, status, payment_hash,
+          zap_request_json, zap_relays_json, zap_signer_pubkey
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       stmt.run(
         payment.id,
@@ -79,6 +95,9 @@ export function createPaymentQueries(db: Database) {
         payment.mint_quote_expiry || null,
         payment.status,
         payment.payment_hash || null,
+        payment.zap_request_json || null,
+        payment.zap_relays_json || null,
+        payment.zap_signer_pubkey || null,
       );
     },
 
@@ -100,11 +119,33 @@ export function createPaymentQueries(db: Database) {
     },
 
     updateQuoteExpiry(id: string, expiry: number): void {
-      db.prepare(`
+      db.prepare(
+        `
         UPDATE payments
         SET mint_quote_expiry = ?, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `).run(expiry, id);
+      `,
+      ).run(expiry, id);
+    },
+
+    saveZapReceipt(id: string, receiptJson: string): void {
+      db.prepare(
+        `
+        UPDATE payments
+        SET zap_receipt_json = ?
+        WHERE id = ?
+      `,
+      ).run(receiptJson, id);
+    },
+
+    markZapReceiptPublished(id: string): void {
+      db.prepare(
+        `
+        UPDATE payments
+        SET zap_receipt_published_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `,
+      ).run(id);
     },
 
     delete(id: string): boolean {

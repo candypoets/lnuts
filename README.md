@@ -10,6 +10,7 @@ resulting ecash through a NIP-98-authenticated endpoint.
 
 - **LNURL-pay Endpoint**: Serve `/.well-known/lnurlp/[alias]` for Lightning payments
 - **Nostr Integration**: Claim and manage handles through NIP-98 authentication
+- **NIP-57 zaps**: Optionally issue zap-committed invoices and publish zap receipts
 - **Cashu Mint Bridge**: Automatically mint Cashu tokens when payments are received
 - **Recipient-selected mints**: Each claimed address chooses its own Cashu mint
 - **Private proof retrieval**: Owners pull proofs through NIP-98 HTTP authentication
@@ -49,6 +50,8 @@ LNUTS_DOMAIN=mydomain.com
 LNUTS_BASE_URL=https://mydomain.com
 LNUTS_DATABASE_PATH=./data/lnuts.db
 LNUTS_DEFAULT_RELAYS=wss://relay.damus.io,wss://relay.nostr.band,wss://nos.lol
+# Optional: enables NIP-57 zap receipts
+LNUTS_ZAP_NSEC=nsec1...
 LNUTS_PORT=3000
 LNUTS_DEBUG_UI=true
 LNUTS_AUTO_START=true
@@ -60,6 +63,10 @@ It must be the exact public HTTP(S) origin seen by clients, including the
 scheme and port when applicable. For example, use `http://befree:5173`, not
 `befree:5173`.
 There is no server-wide default mint: every claim must include a `mint` tag.
+When `LNUTS_ZAP_NSEC` is configured, LNURL discovery advertises NIP-57 support
+and the corresponding public key. Keep the key stable and secret: it signs zap
+receipts for every handle served by this deployment. Without it, normal
+LNURL-pay and proof retrieval continue to work unchanged.
 
 ## Standalone server and diagnostics UI
 
@@ -172,6 +179,7 @@ All routes are automatically handled by the middleware - no additional configura
 interface LnutsOptions {
   dbPath?: string; // SQLite file or containing directory
   nostrRelays?: string[]; // Nostr relays to connect to
+  zapSecretKey?: string; // Optional nsec/hex signer for NIP-57 receipts
   domain?: string; // Domain name for LNURL metadata
   baseUrl?: string; // Public origin, including scheme
   debugUi?: boolean; // Serve /lnuts and its status endpoint
@@ -182,16 +190,17 @@ interface LnutsOptions {
 ### Creating an Instance
 
 ```typescript
-import { LnutsHandler } from '@candypoets/lnuts';
+import { LnutsHandler } from "@candypoets/lnuts";
 
 // Using environment variables
 const lnuts = new LnutsHandler();
 
 // With custom options
 const lnuts = new LnutsHandler({
-  domain: 'mydomain.com',
-  dbPath: './data/lnuts.db',
-  autoStart: false  // Manual service start
+  domain: "mydomain.com",
+  zapSecretKey: process.env.LNUTS_ZAP_NSEC,
+  dbPath: "./data/lnuts.db",
+  autoStart: false, // Manual service start
 });
 
 // Manually start services if autoStart is false
@@ -458,6 +467,30 @@ NIP-98 events. Claim requests additionally require a `payload` tag containing
 the SHA-256 hash of the exact JSON body. No custom event kinds are used, and
 proofs are never published to Nostr relays.
 
+## NIP-57 zaps
+
+Zap support is optional. Set `LNUTS_ZAP_NSEC` (or pass `zapSecretKey`) to make
+LNURL discovery return `allowsNostr: true` and `nostrPubkey`. The callback then:
+
+1. validates the signed kind `9734` request, recipient, amount, and relay list;
+2. asks the recipient-selected Cashu mint for an invoice whose description is
+   the exact zap request;
+3. stores the zap request with the payment;
+4. mints the recipient's P2PK-locked proofs after payment; and
+5. signs and publishes a kind `9735` receipt to the requested relays.
+
+The selected mint must advertise NUT-23 Bolt11-description support. lnuts
+verifies that the returned invoice has the requested amount and commits to the
+exact zap request, either through its description hash or exact description.
+Some strict NIP-57 clients may require the description-hash form, while current
+NUT-23 mints commonly return the exact-description form. Signed receipts are
+stored before relay delivery, and failed relay publication is retried without
+minting the proofs again.
+
+Zap polling stops at the earlier of the mint quote expiry and the BOLT11
+invoice expiry. If the mint returns a non-expiring quote, lnuts uses the
+invoice's expiry (BOLT11 defaults this to one hour).
+
 ## Security Considerations
 
 ### Database Security
@@ -465,6 +498,7 @@ proofs are never published to Nostr relays.
 - Default location is configurable via `dbPath`
 - Ensure proper file permissions
 - Regular backups recommended
+- Protect `LNUTS_ZAP_NSEC`; changing it invalidates receipts for outstanding zap invoices
 
 ## Development
 

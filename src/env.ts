@@ -6,6 +6,7 @@ config();
 interface LnutsEnvironment {
   LNUTS_DOMAIN?: string;
   LNUTS_BASE_URL?: string;
+  LNUTS_ZAP_NSEC?: string;
   LNUTS_DEFAULT_RELAYS?: string;
   LNUTS_DATABASE_PATH?: string;
   LNUTS_PORT?: string;
@@ -26,9 +27,9 @@ export class Environment {
     this.env = {
       LNUTS_DOMAIN: process.env.LNUTS_DOMAIN,
       LNUTS_BASE_URL: process.env.LNUTS_BASE_URL,
+      LNUTS_ZAP_NSEC: process.env.LNUTS_ZAP_NSEC,
       LNUTS_DEFAULT_RELAYS: process.env.LNUTS_DEFAULT_RELAYS,
-      LNUTS_DATABASE_PATH:
-        process.env.LNUTS_DATABASE_PATH || "./data/lnuts.db",
+      LNUTS_DATABASE_PATH: process.env.LNUTS_DATABASE_PATH || "./data/lnuts.db",
       LNUTS_PORT: process.env.LNUTS_PORT || "3000",
       LNUTS_DEBUG_UI: process.env.LNUTS_DEBUG_UI || "true",
       LNUTS_AUTO_START: process.env.LNUTS_AUTO_START || "true",
@@ -49,6 +50,10 @@ export class Environment {
 
   get baseUrl(): string | undefined {
     return this.env.LNUTS_BASE_URL;
+  }
+
+  get zapNsec(): string | undefined {
+    return this.env.LNUTS_ZAP_NSEC;
   }
 
   get defaultRelays(): string[] {
@@ -105,6 +110,7 @@ export const env = Environment.getInstance();
 // Export individual getters for convenience
 export const getDomain = () => env.domain;
 export const getBaseUrl = () => env.baseUrl;
+export const getZapNsec = () => env.zapNsec;
 export const getDefaultRelays = () => env.defaultRelays;
 export const getDatabasePath = () => env.databasePath;
 export const getPort = () => env.port;

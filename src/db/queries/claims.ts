@@ -4,7 +4,9 @@ import type { ClaimData } from "../../types/index.js";
 export function createClaimQueries(db: Database) {
   return {
     getByAlias(alias: string): ClaimData | undefined {
-      return db.prepare("SELECT * FROM claims WHERE alias = ?").get(alias) as ClaimData | undefined;
+      return db.prepare("SELECT * FROM claims WHERE alias = ?").get(alias) as
+        | ClaimData
+        | undefined;
     },
 
     getByPubkey(pubkey: string): ClaimData[] {
@@ -23,16 +25,20 @@ export function createClaimQueries(db: Database) {
     },
 
     exists(alias: string): boolean {
-      const result = db.prepare("SELECT 1 FROM claims WHERE alias = ?").get(alias);
+      const result = db
+        .prepare("SELECT 1 FROM claims WHERE alias = ?")
+        .get(alias);
       return !!result;
     },
 
     existsForDifferentPubkey(alias: string, pubkey: string): boolean {
-      const result = db.prepare("SELECT 1 FROM claims WHERE alias = ? AND pubkey != ?").get(alias, pubkey);
+      const result = db
+        .prepare("SELECT 1 FROM claims WHERE alias = ? AND pubkey != ?")
+        .get(alias, pubkey);
       return !!result;
     },
 
-    create(claim: Omit<ClaimData, 'claimed_at'>): void {
+    create(claim: Omit<ClaimData, "claimed_at">): void {
       const stmt = db.prepare(`
         INSERT INTO claims (alias, pubkey, mint_url, relay_url, p2pk_pubkey, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
@@ -47,12 +53,15 @@ export function createClaimQueries(db: Database) {
       );
     },
 
-    update(alias: string, updates: {
-      mint_url?: string;
-      relay_url?: string | null;
-      p2pk_pubkey?: string | null;
-      created_at?: number;
-    }): void {
+    update(
+      alias: string,
+      updates: {
+        mint_url?: string;
+        relay_url?: string | null;
+        p2pk_pubkey?: string | null;
+        created_at?: number;
+      },
+    ): void {
       const stmt = db.prepare(`
         UPDATE claims
         SET mint_url = ?, relay_url = ?, p2pk_pubkey = ?, created_at = ?
@@ -79,12 +88,14 @@ export function createClaimQueries(db: Database) {
       },
     ): boolean {
       const result = db
-        .prepare(`
+        .prepare(
+          `
           UPDATE claims
           SET alias = ?, mint_url = ?, relay_url = ?,
               p2pk_pubkey = ?, created_at = ?
           WHERE alias = ? AND pubkey = ?
-        `)
+        `,
+        )
         .run(
           newAlias,
           updates.mint_url,
@@ -107,12 +118,14 @@ export function createClaimQueries(db: Database) {
           return false;
         }
 
-        db.prepare(`
+        db.prepare(
+          `
           INSERT INTO claim_tombstones (pubkey, deleted_at)
           VALUES (?, ?)
           ON CONFLICT(pubkey) DO UPDATE SET
             deleted_at = MAX(claim_tombstones.deleted_at, excluded.deleted_at)
-        `).run(pubkey, deletedAt);
+        `,
+        ).run(pubkey, deletedAt);
         return true;
       })();
     },

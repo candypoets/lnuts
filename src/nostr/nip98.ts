@@ -1,8 +1,4 @@
-import {
-  validateEvent,
-  verifyEvent,
-  type Event,
-} from "nostr-tools";
+import { validateEvent, verifyEvent, type Event } from "nostr-tools";
 import { createHash } from "crypto";
 
 const NIP98_KIND = 27235;
@@ -41,7 +37,9 @@ export async function authenticateNip98Request(
   }
 
   if (Math.abs(now - event.created_at) > maxAgeSeconds) {
-    throw new Nip98AuthError("NIP-98 event timestamp is outside the allowed window");
+    throw new Nip98AuthError(
+      "NIP-98 event timestamp is outside the allowed window",
+    );
   }
 
   const urlTag = event.tags.find((tag) => tag[0] === "u");

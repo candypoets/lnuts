@@ -34,13 +34,33 @@ export function validateAlias(alias: string): boolean {
 /**
  * Validate amount in millisatoshis
  */
-export function validateAmount(amount: number): { valid: boolean; reason?: string } {
+export function validateAmount(amount: number): {
+  valid: boolean;
+  reason?: string;
+} {
+  if (!Number.isSafeInteger(amount)) {
+    return {
+      valid: false,
+      reason: "Amount must be an integer number of millisatoshis",
+    };
+  }
+
   if (amount < 1000) {
     return { valid: false, reason: "Amount too small, minimum 1 sat" };
   }
 
   if (amount > 1000000000) {
-    return { valid: false, reason: "Amount too large, maximum 10 million sats" };
+    return {
+      valid: false,
+      reason: "Amount too large, maximum 10 million sats",
+    };
+  }
+
+  if (amount % 1000 !== 0) {
+    return {
+      valid: false,
+      reason: "Amount must be a whole number of satoshis",
+    };
   }
 
   return { valid: true };
