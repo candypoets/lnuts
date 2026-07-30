@@ -1,6 +1,6 @@
 {
   "name": "@candypoets/lnuts",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "LNURL-pay to Cashu mint bridge with Nostr integration",
   "type": "module",
   "main": "./dist/index.js",
@@ -70,7 +70,7 @@
     "vite": "^5.0.0"
   },
   "dependencies": {
-    "@cashu/cashu-ts": "^3.1.1",
+    "@cashu/cashu-ts": "^3.7.1",
     "@scure/base": "^1.1.1",
     "better-sqlite3": "^9.0.0",
     "dotenv": "^16.0.0",

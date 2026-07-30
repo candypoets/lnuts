@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { bech32 } from "@scure/base";
+import { OutputData } from "@cashu/cashu-ts";
 import {
   finalizeEvent,
   generateSecretKey,
@@ -128,6 +129,33 @@ function createTestInvoice(amountMillisats, description) {
     ...Array(104).fill(0),
   );
   return bech32.encode(`lnbc${amountMillisats / 100}n`, data, 10_000);
+}
+
+function createMintPreview(quote, amount = 1) {
+  const blindedMessage = {
+    amount,
+    B_: `02${"1".repeat(64)}`,
+    id: "keyset",
+  };
+  return {
+    method: "bolt11",
+    payload: {
+      quote,
+      outputs: [blindedMessage],
+    },
+    outputData: [
+      {
+        blindedMessage,
+        blindingFactor: 1n,
+        secret: new TextEncoder().encode("prepared secret"),
+        toProof() {
+          throw new Error("not used by the wallet mock");
+        },
+      },
+    ],
+    keysetId: "keyset",
+    quote,
+  };
 }
 
 test("handler does not require a service signing key", (t) => {
@@ -603,9 +631,12 @@ test("polling mints proofs with the mint stored on the payment", async (t) => {
           async checkMintQuoteBolt11() {
             return { state: "PAID" };
           },
-          async mintProofsBolt11(_amount, quoteId, _options, condition) {
-            mintedQuoteIds.push(quoteId);
+          async prepareMint(_method, amount, quoteId, _options, condition) {
             mintConditions.push(condition);
+            return createMintPreview(quoteId, amount);
+          },
+          async completeMint(preview) {
+            mintedQuoteIds.push(preview.quote);
             return [
               {
                 amount: 1,
@@ -679,7 +710,10 @@ test("paid zaps publish a durable kind 9735 receipt and retry unchanged", async 
           async checkMintQuoteBolt11() {
             return { state: "PAID" };
           },
-          async mintProofsBolt11() {
+          async prepareMint(_method, amount, quoteId) {
+            return createMintPreview(quoteId, amount);
+          },
+          async completeMint() {
             mintCalls += 1;
             return [];
           },
@@ -791,7 +825,10 @@ test("a quote reported paid at its expiry is still minted", async (t) => {
           async checkMintQuoteBolt11() {
             return { state: "PAID", expiry };
           },
-          async mintProofsBolt11() {
+          async prepareMint(_method, amount, quoteId) {
+            return createMintPreview(quoteId, amount);
+          },
+          async completeMint() {
             return [];
           },
         };
@@ -830,6 +867,111 @@ test("transient mint errors leave quotes pending for retry", async (t) => {
   await poller.pollOnce();
 
   assert.equal(payments.getById("retryable-quote").status, "pending");
+});
+
+test("an issued quote resumes the persisted mint after a lost response and restart", async (t) => {
+  const db = createTestDatabase(t);
+  const payments = createPaymentQueries(db);
+  payments.create({
+    id: "ambiguous-quote",
+    alias: "alice",
+    invoice: "lnbc1",
+    amount: 2_000,
+    mint_url: "https://mint.example",
+    recipient_pubkey: "a".repeat(64),
+    mint_quote_id: "ambiguous-quote",
+    mint_quote_expiry: Math.floor(Date.now() / 1000) + 300,
+    status: "pending",
+  });
+
+  let quoteChecks = 0;
+  let prepareCalls = 0;
+  let completeCalls = 0;
+  const completedPayloads = [];
+  const wallet = {
+    async checkMintQuoteBolt11() {
+      quoteChecks += 1;
+      return { state: quoteChecks === 1 ? "PAID" : "ISSUED" };
+    },
+    async prepareMint(_method, amount, quoteId) {
+      prepareCalls += 1;
+      return createMintPreview(quoteId, amount);
+    },
+    async completeMint(preview) {
+      completeCalls += 1;
+      completedPayloads.push(JSON.stringify(preview.payload));
+      if (completeCalls === 1) {
+        throw new Error("mint issued proofs but the response was lost");
+      }
+      assert.ok(preview.outputData[0] instanceof OutputData);
+      return [
+        {
+          amount: 2,
+          id: "keyset",
+          secret: "prepared secret",
+          C: "02abcdef",
+        },
+      ];
+    },
+  };
+  const walletProvider = {
+    async getWallet() {
+      return wallet;
+    },
+  };
+
+  const firstPoller = createPaymentPoller({ db, walletProvider });
+  await firstPoller.pollOnce();
+
+  const interrupted = payments.getById("ambiguous-quote");
+  assert.equal(interrupted.status, "pending");
+  assert.ok(interrupted.mint_preview_json);
+
+  // A new poller represents a process restart. The mint now reports that the
+  // quote was already issued, so recovery must reuse the stored outputs.
+  const restartedPoller = createPaymentPoller({ db, walletProvider });
+  await restartedPoller.pollOnce();
+
+  const recovered = payments.getById("ambiguous-quote");
+  assert.equal(recovered.status, "minted");
+  assert.equal(recovered.mint_preview_json, null);
+  assert.equal(prepareCalls, 1);
+  assert.equal(completeCalls, 2);
+  assert.equal(completedPayloads[0], completedPayloads[1]);
+  assert.equal(JSON.parse(recovered.token_json).token[0].proofs[0].amount, 2);
+});
+
+test("an issued legacy quote without prepared mint state fails explicitly", async (t) => {
+  const db = createTestDatabase(t);
+  const payments = createPaymentQueries(db);
+  payments.create({
+    id: "legacy-issued-quote",
+    alias: "alice",
+    invoice: "lnbc1",
+    amount: 1_000,
+    mint_url: "https://mint.example",
+    recipient_pubkey: "a".repeat(64),
+    mint_quote_id: "legacy-issued-quote",
+    status: "pending",
+  });
+  const poller = createPaymentPoller({
+    db,
+    walletProvider: {
+      async getWallet() {
+        return {
+          async checkMintQuoteBolt11() {
+            return { state: "ISSUED" };
+          },
+        };
+      },
+    },
+  });
+
+  await poller.pollOnce();
+
+  const payment = payments.getById("legacy-issued-quote");
+  assert.equal(payment.status, "failed");
+  assert.match(payment.failure_reason, /without recoverable mint state/);
 });
 
 test("GET /api/proofs returns proofs only to the NIP-98 signer", async (t) => {
@@ -1073,5 +1215,11 @@ test("existing payments are migrated with a recipient ownership snapshot", (t) =
   assert.equal(
     migratedDb.prepare("PRAGMA foreign_key_list(payments)").all().length,
     0,
+  );
+  assert.ok(
+    migratedDb
+      .prepare("PRAGMA table_info(payments)")
+      .all()
+      .some((column) => column.name === "mint_preview_json"),
   );
 });

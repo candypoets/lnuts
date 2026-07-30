@@ -46,6 +46,7 @@ export interface PaymentData {
   zap_signer_pubkey?: string;
   zap_receipt_json?: string;
   zap_receipt_published_at?: string;
+  mint_preview_json?: string;
   token_json?: string;
   failure_reason?: string;
   created_at: string;

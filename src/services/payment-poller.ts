@@ -1,5 +1,10 @@
 import type { Database } from "better-sqlite3";
-import { MintQuoteState } from "@cashu/cashu-ts";
+import {
+  MintQuoteState,
+  OutputData,
+  type MintPreview,
+  type SerializedBlindedMessage,
+} from "@cashu/cashu-ts";
 import type { Event } from "nostr-tools";
 import { createPaymentQueries } from "../db/queries/payments.js";
 import type { PaymentData } from "../types/index.js";
@@ -13,6 +18,21 @@ export interface PaymentPollerOptions {
   intervalMs?: number;
   zapSigner?: ZapSigner;
   publishZapReceipt?: (relays: string[], event: Event) => Promise<void>;
+}
+
+interface StoredMintOutput {
+  blindedMessage: SerializedBlindedMessage;
+  blindingFactor: string;
+  secret: string;
+}
+
+interface StoredMintPreview {
+  version: 1;
+  method: string;
+  payload: MintPreview["payload"];
+  outputData: StoredMintOutput[];
+  keysetId: string;
+  quote: string;
 }
 
 export function createPaymentPoller(options: PaymentPollerOptions) {
@@ -76,12 +96,26 @@ export function createPaymentPoller(options: PaymentPollerOptions) {
       return;
     }
 
-    if (quote.state !== MintQuoteState.PAID) {
+    if (quote.state === MintQuoteState.ISSUED && !payment.mint_preview_json) {
+      const error = new Error(
+        `Mint quote ${payment.mint_quote_id} was issued without recoverable mint state`,
+      );
+      payments.updateStatus(payment.id, "failed", undefined, error);
+      console.error(error.message);
+      return;
+    }
+
+    if (
+      quote.state !== MintQuoteState.PAID &&
+      !(quote.state === MintQuoteState.ISSUED && payment.mint_preview_json)
+    ) {
       console.log(`Payment ${payment.id} state: ${quote.state}`);
       return;
     }
 
-    console.log(`Invoice paid for payment ${payment.id}, minting tokens...`);
+    console.log(
+      `${quote.state === MintQuoteState.ISSUED ? "Recovering" : "Minting"} tokens for payment ${payment.id}...`,
+    );
 
     const lockingPubkey = payment.locking_pubkey || payment.recipient_pubkey;
 
@@ -94,12 +128,27 @@ export function createPaymentPoller(options: PaymentPollerOptions) {
 
     console.log("payment amount in sats:", Math.floor(payment.amount / 1000));
 
-    const proofs = await wallet.mintProofsBolt11(
-      Math.floor(payment.amount / 1000),
-      payment.mint_quote_id!,
-      {},
-      p2pkOptions,
-    );
+    let mintPreview: MintPreview;
+    if (payment.mint_preview_json) {
+      mintPreview = deserializeMintPreview(payment.mint_preview_json);
+    } else {
+      const prepared = await wallet.prepareMint(
+        "bolt11",
+        Math.floor(payment.amount / 1000),
+        payment.mint_quote_id!,
+        {},
+        p2pkOptions,
+      );
+      const persisted = payments.saveMintPreviewIfAbsent(
+        payment.id,
+        serializeMintPreview(prepared),
+      );
+      // Another process may have prepared this payment first. Always complete
+      // the exact transaction that won the durable database write.
+      mintPreview = deserializeMintPreview(persisted);
+    }
+
+    const proofs = await wallet.completeMint(mintPreview);
 
     const token = {
       token: [
@@ -111,8 +160,8 @@ export function createPaymentPoller(options: PaymentPollerOptions) {
       ],
     };
 
-    // Update payment status
-    payments.updateStatus(payment.id, "minted", JSON.stringify(token));
+    // Store the bearer proofs and clear the temporary blinding data atomically.
+    payments.markMinted(payment.id, JSON.stringify(token));
 
     console.log(`Tokens minted for payment ${payment.id}`);
 
@@ -199,5 +248,50 @@ export function createPaymentPoller(options: PaymentPollerOptions) {
     },
 
     pollOnce,
+  };
+}
+
+function serializeMintPreview(preview: MintPreview): string {
+  const stored: StoredMintPreview = {
+    version: 1,
+    method: preview.method,
+    payload: preview.payload,
+    outputData: preview.outputData.map((output) => ({
+      blindedMessage: output.blindedMessage,
+      blindingFactor: output.blindingFactor.toString(10),
+      secret: Buffer.from(output.secret).toString("base64"),
+    })),
+    keysetId: preview.keysetId,
+    quote: preview.quote,
+  };
+  return JSON.stringify(stored);
+}
+
+function deserializeMintPreview(value: string): MintPreview {
+  const stored = JSON.parse(value) as StoredMintPreview;
+  if (
+    stored.version !== 1 ||
+    typeof stored.method !== "string" ||
+    typeof stored.keysetId !== "string" ||
+    typeof stored.quote !== "string" ||
+    !stored.payload ||
+    !Array.isArray(stored.outputData)
+  ) {
+    throw new Error("Stored mint state has an unsupported format");
+  }
+
+  return {
+    method: stored.method,
+    payload: stored.payload,
+    outputData: stored.outputData.map(
+      (output) =>
+        new OutputData(
+          output.blindedMessage,
+          BigInt(output.blindingFactor),
+          Uint8Array.from(Buffer.from(output.secret, "base64")),
+        ),
+    ),
+    keysetId: stored.keysetId,
+    quote: stored.quote,
   };
 }

@@ -243,6 +243,7 @@ await lnuts.start();
 - `comment`: Optional payment comment
 - `recipient_pubkey`: Snapshot of the owner entitled to retrieve the proofs
 - `locking_pubkey`: Snapshot of the P2PK key used when minting the proofs
+- `mint_preview_json`: Temporary replay-safe mint state, cleared after proofs are stored
 - `status`: pending | minted | expired | failed
 - `created_at`: Payment creation timestamp
 - `updated_at`: Last update timestamp
@@ -257,7 +258,14 @@ The handler automatically polls the Cashu mint for paid invoices:
 - Automatically mints tokens when payment is confirmed
 - Polls each quote until the mint-provided expiry and performs a final check
 - Keeps temporary mint and network failures pending for retry
+- Persists the prepared mint outputs before issuance so an `ISSUED` quote can
+  be recovered after a lost response or process restart
 - Stores tokens for authenticated retrieval
+
+Replay recovery uses the mint's NUT-19 response cache and must occur within the
+retention window advertised by that mint. A legacy `ISSUED` payment created
+without prepared mint state is marked failed explicitly because its randomized
+proof secrets cannot be reconstructed.
 
 ## API Endpoints
 
@@ -485,7 +493,9 @@ exact zap request, either through its description hash or exact description.
 Some strict NIP-57 clients may require the description-hash form, while current
 NUT-23 mints commonly return the exact-description form. Signed receipts are
 stored before relay delivery, and failed relay publication is retried without
-minting the proofs again.
+minting the proofs again. The mint transaction itself is prepared and stored
+before issuance, so a lost mint response can be retried with the exact same
+blinded outputs when the mint supports NUT-19.
 
 Zap polling stops at the earlier of the mint quote expiry and the BOLT11
 invoice expiry. If the mint returns a non-expiring quote, lnuts uses the
@@ -498,6 +508,8 @@ invoice's expiry (BOLT11 defaults this to one hour).
 - Default location is configurable via `dbPath`
 - Ensure proper file permissions
 - Regular backups recommended
+- Treat the database as secret: pending mint previews and minted Cashu proofs
+  contain bearer-value material
 - Protect `LNUTS_ZAP_NSEC`; changing it invalidates receipts for outstanding zap invoices
 
 ## Development

@@ -128,6 +128,51 @@ export function createPaymentQueries(db: Database) {
       ).run(expiry, id);
     },
 
+    saveMintPreviewIfAbsent(id: string, previewJson: string): string {
+      return db.transaction(() => {
+        db.prepare(
+          `
+          UPDATE payments
+          SET mint_preview_json = ?
+          WHERE id = ?
+            AND status = 'pending'
+            AND mint_preview_json IS NULL
+        `,
+        ).run(previewJson, id);
+
+        const row = db
+          .prepare(
+            "SELECT status, mint_preview_json FROM payments WHERE id = ?",
+          )
+          .get(id) as
+          | { status: PaymentData["status"]; mint_preview_json: string | null }
+          | undefined;
+        if (row?.status !== "pending") {
+          throw new Error(`Payment ${id} is no longer pending`);
+        }
+        if (!row?.mint_preview_json) {
+          throw new Error(
+            `Payment ${id} was not found while saving mint state`,
+          );
+        }
+        return row.mint_preview_json;
+      })();
+    },
+
+    markMinted(id: string, tokenJson: string): void {
+      db.prepare(
+        `
+        UPDATE payments
+        SET status = 'minted',
+            token_json = ?,
+            failure_reason = NULL,
+            mint_preview_json = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `,
+      ).run(tokenJson, id);
+    },
+
     saveZapReceipt(id: string, receiptJson: string): void {
       db.prepare(
         `

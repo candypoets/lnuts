@@ -41,6 +41,7 @@ const migrations = [
     zap_signer_pubkey TEXT,
     zap_receipt_json TEXT,
     zap_receipt_published_at TIMESTAMP,
+    mint_preview_json TEXT,
     token_json TEXT,
     failure_reason TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -103,6 +104,9 @@ export function setupDatabase(
     db.exec(
       "ALTER TABLE payments ADD COLUMN zap_receipt_published_at TIMESTAMP",
     );
+  }
+  if (!paymentColumns.some((column) => column.name === "mint_preview_json")) {
+    db.exec("ALTER TABLE payments ADD COLUMN mint_preview_json TEXT");
   }
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_payments_recipient_pubkey ON payments(recipient_pubkey)",
@@ -185,6 +189,7 @@ function removePaymentsClaimForeignKey(db: Database.Database): void {
           zap_signer_pubkey TEXT,
           zap_receipt_json TEXT,
           zap_receipt_published_at TIMESTAMP,
+          mint_preview_json TEXT,
           token_json TEXT,
           failure_reason TEXT,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -195,14 +200,14 @@ function removePaymentsClaimForeignKey(db: Database.Database): void {
           id, alias, invoice, amount, status, mint_url, recipient_pubkey,
           locking_pubkey, payment_hash, mint_quote_id, mint_quote_expiry,
           zap_request_json, zap_relays_json, zap_signer_pubkey,
-          zap_receipt_json, zap_receipt_published_at, token_json,
+          zap_receipt_json, zap_receipt_published_at, mint_preview_json, token_json,
           failure_reason, created_at, updated_at
         )
         SELECT
           id, alias, invoice, amount, status, mint_url, recipient_pubkey,
           locking_pubkey, payment_hash, mint_quote_id, mint_quote_expiry,
           zap_request_json, zap_relays_json, zap_signer_pubkey,
-          zap_receipt_json, zap_receipt_published_at, token_json,
+          zap_receipt_json, zap_receipt_published_at, mint_preview_json, token_json,
           failure_reason, created_at, updated_at
         FROM payments_with_claim_fk;
 
@@ -246,6 +251,7 @@ export type Payment = {
   zap_signer_pubkey: string | null;
   zap_receipt_json: string | null;
   zap_receipt_published_at: string | null;
+  mint_preview_json: string | null;
   token_json: string | null;
   failure_reason: string | null;
   created_at: string;
