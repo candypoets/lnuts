@@ -289,7 +289,7 @@ test("LNURL discovery advertises NIP-57 only when a zap signer is configured", a
   assert.equal(zapResult.data.nostrPubkey, zapPubkey);
 });
 
-test("a valid NIP-57 request becomes the mint invoice description", async (t) => {
+test("a valid NIP-57 request asks the mint for a description hash", async (t) => {
   const db = createTestDatabase(t);
   const recipientPubkey = getPublicKey(generateSecretKey());
   const senderSecretKey = generateSecretKey();
@@ -307,14 +307,24 @@ test("a valid NIP-57 request becomes the mint invoice description", async (t) =>
     walletProvider: {
       async getWallet() {
         return {
-          async createMintQuoteBolt11(amount, description) {
-            assert.equal(amount, 21);
-            descriptions.push(description);
-            return {
-              quote: "zap-quote",
-              request: createTestInvoice(amount * 1_000, description),
-              expiry: null,
-            };
+          mint: {
+            async createMintQuoteBolt11(payload) {
+              assert.deepEqual(payload, {
+                amount: 21,
+                unit: "sat",
+                description: rawZapRequest,
+                description_hash: true,
+              });
+              descriptions.push(payload.description);
+              return {
+                quote: "zap-quote",
+                request: createTestInvoice(
+                  payload.amount * 1_000,
+                  payload.description,
+                ),
+                expiry: null,
+              };
+            },
           },
         };
       },
@@ -372,12 +382,14 @@ test("a zap invoice that does not commit to the request is rejected", async (t) 
     walletProvider: {
       async getWallet() {
         return {
-          async createMintQuoteBolt11() {
-            return {
-              quote: "bad-zap-quote",
-              request: createTestInvoice(1_000, "not the zap request"),
-              expiry: 2_000_000_000,
-            };
+          mint: {
+            async createMintQuoteBolt11() {
+              return {
+                quote: "bad-zap-quote",
+                request: createTestInvoice(1_000, "not the zap request"),
+                expiry: 2_000_000_000,
+              };
+            },
           },
         };
       },
