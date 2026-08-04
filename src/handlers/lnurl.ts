@@ -107,10 +107,17 @@ export function createLnurlHandlers(deps: LnurlHandlerDeps) {
       try {
         // Request a quote from the mint selected by this recipient.
         const wallet = await deps.walletProvider.getWallet(claim.mint_url);
-        const quote = await wallet.createMintQuoteBolt11(
-          Math.floor(amount / 1000), // Convert msats to sats
-          zapRequest?.raw,
-        );
+        const amountSat = Math.floor(amount / 1000);
+        const quote = zapRequest
+          ? await wallet.mint.createMintQuoteBolt11({
+              amount: amountSat,
+              unit: "sat",
+              description: zapRequest.raw,
+              description_hash: true,
+            } as Parameters<typeof wallet.mint.createMintQuoteBolt11>[0] & {
+              description_hash: true;
+            })
+          : await wallet.createMintQuoteBolt11(amountSat);
 
         let quoteExpiry = quote.expiry;
         if (zapRequest) {
